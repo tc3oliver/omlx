@@ -1919,6 +1919,11 @@ def _unsupported_mid_system_policy() -> str:
     return "user_note_safe" if preserve_cache else "strict"
 
 
+_MTP_USAGE_FIELDS = frozenset(
+    name for name in Usage.model_fields if name.startswith("mtp_")
+)
+
+
 def _mtp_usage_fields(output: Any) -> dict:
     """Map a terminal MTP stats snapshot onto ``Usage`` keyword arguments.
 
@@ -1928,6 +1933,12 @@ def _mtp_usage_fields(output: Any) -> dict:
     stats = getattr(output, "mtp_stats", None)
     if not isinstance(stats, dict) or not stats:
         return {}
+    if "cycles" not in stats:
+        # Not a snapshot, so it is already in usage shape: a proxying engine
+        # forwarded the fields straight off a backend's usage object. Keep
+        # only known names. (A snapshot has its own "mtp_head_ms" key, so
+        # the presence of an "mtp_" prefix does not distinguish the two.)
+        return {k: v for k, v in stats.items() if k in _MTP_USAGE_FIELDS}
     return {
         "mtp_cycles": stats.get("cycles"),
         "mtp_accepted_tokens": stats.get("accepts"),

@@ -131,6 +131,23 @@ def _reasoning_effort_retry_payloads(
     return variants
 
 
+def _backend_mtp_usage(usage: Any) -> dict | None:
+    """Forward native-MTP usage fields emitted by the rank-zero backend.
+
+    This process proxies to a backend that runs the MTP patch itself, so
+    the counters arrive already in usage shape (``mtp_*``) rather than as
+    the internal snapshot. They are passed through untouched.
+    """
+    if not isinstance(usage, dict):
+        return None
+    fields = {
+        key: value
+        for key, value in usage.items()
+        if isinstance(key, str) and key.startswith("mtp_") and value is not None
+    }
+    return fields or None
+
+
 class DistributedInferenceError(RuntimeError):
     """A bounded error surfaced when the private rank-zero backend fails."""
 
@@ -1214,6 +1231,7 @@ raise SystemExit(2)
             message = choice["message"]
             usage = body["usage"]
             details = usage.get("prompt_tokens_details") or {}
+            mtp_stats = _backend_mtp_usage(usage)
             tool_calls = self._normalize_backend_tool_calls(message.get("tool_calls"))
             text = self._join_reasoning_and_content(
                 message.get("reasoning") or message.get("reasoning_content"),
@@ -1231,6 +1249,7 @@ raise SystemExit(2)
                 ),
                 tool_calls=tool_calls,
                 cached_tokens=int(details.get("cached_tokens", 0)),
+                mtp_stats=mtp_stats,
                 generated_at=started_at,
                 generated_until=time.monotonic(),
             )
@@ -1290,6 +1309,7 @@ raise SystemExit(2)
         prompt_tokens = 0
         completion_tokens = 0
         cached_tokens = 0
+        stream_mtp_stats: dict | None = None
         finish_reason: str | None = None
         full_text = ""
         first_token_at: float | None = None
@@ -1358,6 +1378,9 @@ raise SystemExit(2)
                             )
                             completion_tokens = int(
                                 usage.get("completion_tokens", completion_tokens)
+                            )
+                            stream_mtp_stats = (
+                                _backend_mtp_usage(usage) or stream_mtp_stats
                             )
                             details = usage.get("prompt_tokens_details") or {}
                             if not isinstance(details, dict):
@@ -1497,6 +1520,7 @@ raise SystemExit(2)
             finished=True,
             tool_calls=tool_calls,
             cached_tokens=cached_tokens,
+            mtp_stats=stream_mtp_stats,
             generated_at=first_token_at,
             generated_until=finished_at,
             first_token_at=first_token_at,
@@ -1573,6 +1597,7 @@ raise SystemExit(2)
             choice = body["choices"][0]
             usage = body["usage"]
             details = usage.get("prompt_tokens_details") or {}
+            mtp_stats = _backend_mtp_usage(usage)
             text = choice.get("text") or ""
             return GenerationOutput(
                 text=text,
@@ -1581,6 +1606,7 @@ raise SystemExit(2)
                 completion_tokens=int(usage["completion_tokens"]),
                 finish_reason=choice.get("finish_reason") or "stop",
                 cached_tokens=int(details.get("cached_tokens", 0)),
+                mtp_stats=mtp_stats,
                 generated_at=started_at,
                 generated_until=time.monotonic(),
             )
@@ -1622,6 +1648,7 @@ raise SystemExit(2)
         prompt_tokens = len(self._tokenizer.encode(prompt))
         completion_tokens = 0
         cached_tokens = 0
+        stream_mtp_stats: dict | None = None
         finish_reason: str | None = None
         pending_final_text = ""
         full_text = ""
@@ -1686,6 +1713,9 @@ raise SystemExit(2)
                             )
                             completion_tokens = int(
                                 usage.get("completion_tokens", completion_tokens)
+                            )
+                            stream_mtp_stats = (
+                                _backend_mtp_usage(usage) or stream_mtp_stats
                             )
                             details = usage.get("prompt_tokens_details") or {}
                             if not isinstance(details, dict):
@@ -1769,6 +1799,7 @@ raise SystemExit(2)
             finish_reason=finish_reason or "stop",
             finished=True,
             cached_tokens=cached_tokens,
+            mtp_stats=stream_mtp_stats,
             generated_at=first_token_at,
             generated_until=finished_at,
             first_token_at=first_token_at,

@@ -171,6 +171,96 @@ def test_published_stats_map_is_bounded():
     bg._MTP_FINAL_STATS.clear()
 
 
+# --- engine pass-through ----------------------------------------------------
+
+
+def _terminal_request_output(**extra):
+    from omlx.request import RequestOutput
+
+    return RequestOutput(
+        request_id="r1",
+        output_text="hi",
+        prompt_tokens=3,
+        completion_tokens=5,
+        finished=True,
+        finish_reason="stop",
+        **extra,
+    )
+
+
+def test_generation_output_defaults_to_no_mtp_stats():
+    from omlx.engine.base import GenerationOutput
+
+    assert GenerationOutput(text="hi").mtp_stats is None
+
+
+@pytest.mark.parametrize(
+    "module_name,needle",
+    [
+        # Every engine that can host the mlx_lm_mtp patch must carry the
+        # snapshot from the scheduler output onto its GenerationOutput.
+        ("omlx/engine/batched.py", 'mtp_stats=getattr(output, "mtp_stats", None)'),
+        ("omlx/engine/vlm.py", 'mtp_stats=getattr(output, "mtp_stats", None)'),
+    ],
+)
+def test_engine_passes_stats_through(module_name, needle):
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / module_name).read_text()
+    # Both the non-streaming return and the streaming yield.
+    assert source.count(needle) >= 2, module_name
+
+
+def test_vlm_stream_aggregating_wrappers_carry_stats():
+    """chat()/generate() that re-aggregate their own stream keep the stats."""
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / "omlx/engine/vlm.py").read_text()
+    assert (
+        source.count('mtp_stats=getattr(last_output, "mtp_stats", None)') == 2
+    )
+
+
+def test_output_collector_merge_keeps_terminal_stats():
+    from omlx.output_collector import RequestOutputCollector
+
+    collector = RequestOutputCollector()
+    collector.put(_terminal_request_output())
+    collector.put(_terminal_request_output(mtp_stats=mtp_stats_snapshot(_stats())))
+    merged = collector.get_nowait()
+    assert merged.mtp_stats["accepts"] == 21
+
+    collector.put(_terminal_request_output(mtp_stats=mtp_stats_snapshot(_stats())))
+    collector.put(_terminal_request_output())
+    merged = collector.get_nowait()
+    assert merged.mtp_stats["accepts"] == 21
+
+
+# --- proxying engine --------------------------------------------------------
+
+
+def test_backend_mtp_usage_extracts_only_mtp_fields():
+    from omlx.engine.distributed import _backend_mtp_usage
+
+    assert _backend_mtp_usage({"prompt_tokens": 3, "completion_tokens": 5}) is None
+    assert _backend_mtp_usage(None) is None
+    assert _backend_mtp_usage({"mtp_cycles": None}) is None
+    assert _backend_mtp_usage(
+        {"prompt_tokens": 3, "mtp_cycles": 10, "mtp_accept_rate": 0.75}
+    ) == {"mtp_cycles": 10, "mtp_accept_rate": 0.75}
+
+
+def test_usage_fields_pass_through_already_flat_stats():
+    """A proxied backend hands over usage-shaped fields, not the snapshot."""
+    forwarded = {"mtp_cycles": 10, "mtp_accept_rate": 0.75, "bogus_key": 1}
+    fields = _mtp_usage_fields(_Output(mtp_stats=forwarded))
+    assert fields == {"mtp_cycles": 10, "mtp_accept_rate": 0.75}
+    usage = Usage(
+        prompt_tokens=1, completion_tokens=2, total_tokens=3, **fields
+    )
+    assert usage.model_dump(exclude_none=True)["mtp_cycles"] == 10
+
+
 # --- (c) fixed-depth env parsing -------------------------------------------
 
 
