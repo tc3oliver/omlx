@@ -247,6 +247,14 @@ class ModelSettings:
         specprefill_draft_model: Path to draft model for SpecPrefill.
         specprefill_keep_pct: Keep rate for SpecPrefill (0.1–0.5).
         specprefill_threshold: Min tokens to trigger SpecPrefill.
+        shadow_prefill_enabled: Enable progressive shadow prefill (EXP-003), a
+            scheduler-owned dense re-read of a range a sparse prefill already
+            served, run only while the scheduler is idle.
+        shadow_prefill_budget_pct: Ceiling on the share of wall time the
+            shadow may receive, in percent (0-100).
+        shadow_prefill_publish_mode: "progressive" publishes at every safe
+            boundary; "terminal" publishes only when the whole target
+            completes.
         dflash_enabled: Enable DFlash speculative decoding.
         dflash_draft_model: Path/repo for DFlash draft checkpoint.
         dflash_draft_quant_enabled: Enable draft model quantization.
@@ -396,6 +404,12 @@ class ModelSettings:
     specprefill_keep_pct: Optional[float] = None  # Keep rate (0.1-0.5, default 0.2)
     specprefill_threshold: Optional[int] = None  # Min tokens to trigger (default 8192)
 
+    # Progressive shadow prefill (EXP-003, experimental: scheduler-owned dense
+    # re-prefill of ranges a sparse SpecPrefill turn left uncanonicalized)
+    shadow_prefill_enabled: bool = False
+    shadow_prefill_budget_pct: float = 0.0  # Ceiling on shadow's share of wall time, 0-100
+    shadow_prefill_publish_mode: str = "progressive"  # "progressive" | "terminal"
+
     # DFlash (block diffusion speculative decoding)
     dflash_enabled: bool = False
     dflash_draft_model: Optional[str] = None  # Path/repo for DFlash draft checkpoint
@@ -523,6 +537,12 @@ class ModelSettings:
                     "vlm_mtp decode path does not apply"
                 )
         validate_moe_expert_offload(self.to_dict())
+        if self.shadow_prefill_publish_mode not in ("progressive", "terminal"):
+            raise ValueError(
+                "shadow_prefill_publish_mode must be 'progressive' or 'terminal'"
+            )
+        if not 0 <= self.shadow_prefill_budget_pct <= 100:
+            raise ValueError("shadow_prefill_budget_pct must be between 0 and 100")
 
     def to_dict(self) -> dict:
         """Convert to dictionary, excluding None values.

@@ -351,6 +351,10 @@ class ModelSettingsRequest(BaseModel):
     specprefill_draft_model: str | None = None
     specprefill_keep_pct: float | None = None
     specprefill_threshold: int | None = None
+    # Progressive shadow prefill (dense re-read of a sparsely-served range)
+    shadow_prefill_enabled: bool | None = None
+    shadow_prefill_budget_pct: float | None = None
+    shadow_prefill_publish_mode: str | None = None
     # DFlash (block diffusion speculative decoding)
     dflash_enabled: bool | None = None
     dflash_draft_model: str | None = None
@@ -3045,6 +3049,21 @@ async def update_model_settings(
         current_settings.specprefill_keep_pct = request.specprefill_keep_pct or None
     if "specprefill_threshold" in sent:
         current_settings.specprefill_threshold = request.specprefill_threshold or None
+    # Shadow prefill settings. Budget and mode are carried even when the value
+    # is falsy: 0.0 is a meaningful budget (the shadow is admitted but never
+    # served), not an absent one.
+    if "shadow_prefill_enabled" in sent:
+        current_settings.shadow_prefill_enabled = bool(
+            request.shadow_prefill_enabled
+        )
+    if "shadow_prefill_budget_pct" in sent:
+        current_settings.shadow_prefill_budget_pct = float(
+            request.shadow_prefill_budget_pct or 0.0
+        )
+    if "shadow_prefill_publish_mode" in sent:
+        current_settings.shadow_prefill_publish_mode = (
+            request.shadow_prefill_publish_mode or "progressive"
+        )
     # DFlash settings
     if "dflash_enabled" in sent:
         new_dflash_enabled = (

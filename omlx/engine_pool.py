@@ -21,7 +21,7 @@ import logging
 import os
 import time
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -58,6 +58,7 @@ from .model_settings import (
     validate_ane_prefill,
 )
 from .scheduler import SchedulerConfig
+from .shadow_prefill import apply_shadow_prefill_settings
 from .utils.proc_memory import get_phys_footprint
 
 logger = logging.getLogger(__name__)
@@ -913,6 +914,18 @@ class EnginePool:
             add("specprefill_keep_pct", data.get("specprefill_keep_pct", 0.2))
             add("specprefill_threshold", data.get("specprefill_threshold"))
 
+        shadow_prefill_active = bool(data.get("shadow_prefill_enabled", False))
+        add("shadow_prefill_enabled", shadow_prefill_active)
+        if shadow_prefill_active:
+            add(
+                "shadow_prefill_budget_pct",
+                data.get("shadow_prefill_budget_pct", 0.0),
+            )
+            add(
+                "shadow_prefill_publish_mode",
+                data.get("shadow_prefill_publish_mode", "progressive"),
+            )
+
         dflash_active = (
             bool(data.get("dflash_enabled", False))
             and has_value("dflash_draft_model")
@@ -1467,6 +1480,15 @@ class EnginePool:
         scheduler = self._resolve_scheduler_from_engine(entry.engine)
         if scheduler is None:
             return False
+        # Scheduler-owned background work is not a request and nothing else will
+        # end it, but it does keep the scheduler non-quiescent. An unload that
+        # polls this predicate would never go ready, the pending marker would
+        # stay installed, and every later acquisition of this model would be
+        # refused. Background work yields to an unload; it never blocks one.
+        cancel_background = getattr(scheduler, "cancel_shadow_work", None)
+        if callable(cancel_background):
+            with suppress(Exception):
+                cancel_background("unload_pending")
         has_requests = getattr(scheduler, "has_requests", None)
         if callable(has_requests):
             try:
@@ -2961,6 +2983,11 @@ class EnginePool:
             # right values when it builds `SchedulerConfig` internally.
             self._scheduler_config.model_name = model_id
             self._scheduler_config.model_path = entry.model_path
+
+            # Progressive shadow prefill (EXP-003) is scheduler-owned and its
+            # three knobs are per-model, so they ride the same shared
+            # scheduler config as model_name/model_path above.
+            apply_shadow_prefill_settings(self._scheduler_config, model_settings)
 
             # Native MTP forces LM-only dispatch even for VLM models. Vision
             # encoder weights are ignored because the patched mtp_forward only

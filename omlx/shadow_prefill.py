@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Progressive shadow prefill: bookkeeping for a scheduler-owned dense re-prefill.
+
+A sparse (SpecPrefill) prefill serves its request and leaves nothing the prefix
+cache will accept: ``_cleanup_finished`` refuses to extract a cache whose
+``specprefill_indices`` is set, and the non-sliceable layers of a hybrid model
+only carry real state at a captured block boundary. The reusable dense prefix
+therefore stops advancing, and every later turn in the session pays to
+recompute the suffix the sparse turn did not canonicalize.
+
+This module holds the *decision* half of a shadow prefill: a dense re-read of a
+token range the session has already been served, run as scheduler-owned work,
+which publishes ordinary canonical cache state. It deliberately contains no MLX
+and touches no cache, so the policy can be tested without a model. The
+execution half lives in ``Scheduler``.
+
+Three things it exists to get right:
+
+**Debt is the state variable.** ``canonical_debt = prompt_tokens -
+longest_committed_canonical_prefix``. A shadow job is worth running exactly
+while that number is positive and falling.
+
+**Publication is progressive or terminal, not both.** ``Shadow-End`` publishes
+when the whole target finishes, so an interrupted job is worth nothing.
+``PASS`` publishes at every safe boundary, so an interrupted job is worth the
+prefix it reached. The difference between the two is the only thing that
+isolates the value of progressive publication from background recovery itself.
+
+**Growth is append-only and single-flight.** A session that adds a turn extends
+the live job's target rather than starting a second one, because two jobs on
+one session would recompute the same prefix twice and race to publish it.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+
+# A shadow chunk cannot be interrupted once it is handed to the model, so the
+# budget can only be enforced between chunks. Sampling the foreground's own
+# decode rate is the scheduler's job; this module only accounts for what it is
+# told.
+DEFAULT_BUDGET_PCT = 0.0
+
+# How many consecutive yields a job may take before it is given up on. A yield
+# means the chunk did not run — the memory throttle wanted headroom, or the
+# chunk was aborted — and nothing the shadow itself does will change that, so
+# retrying forever only keeps an idle engine awake.
+MAX_CONSECUTIVE_YIELDS = 8
+
+
+class PublishMode(str, Enum):
+    """When a shadow job hands canonical state to the prefix cache."""
+
+    TERMINAL = "terminal"       # Shadow-End: publish only when the target completes
+    PROGRESSIVE = "progressive"  # PASS: publish at every safe boundary
+
+
+def safe_publish_boundary(*, tokens_committed: int, block_size: int) -> int:
+    """The largest boundary at or below *tokens_committed* that may be published.
+
+    Non-sliceable layers carry real state only at a block boundary; anything
+    between two boundaries restores as a placeholder and is rejected or walked
+    back. Publishing a partial block is therefore not a smaller win, it is a
+    corrupt one, so the floor is the block below.
+    """
+    if block_size <= 0 or tokens_committed <= 0:
+        return 0
+    return (tokens_committed // block_size) * block_size
+
+
+@dataclass
+class ShadowBudget:
+    """A bounded share of wall time, measured rather than assumed.
+
+    The budget is a ceiling on service the shadow may *receive*, not a promise
+    that it will receive it. Both numbers are reported, because "the shadow got
+    no service" and "the shadow got service and it was not enough" are
+    different results and the experiment has to tell them apart.
+    """
+
+    pct: float = DEFAULT_BUDGET_PCT
+    service_s: float = 0.0
+    wall_start_s: float = field(default_factory=time.perf_counter)
+
+    def elapsed_s(self, now: float | None = None) -> float:
+        return max(0.0, (now if now is not None else time.perf_counter()) - self.wall_start_s)
+
+    def share(self, now: float | None = None) -> float:
+        elapsed = self.elapsed_s(now)
+        return (self.service_s / elapsed) if elapsed > 0 else 0.0
+
+    def allows(self, now: float | None = None) -> bool:
+        if self.pct <= 0:
+            return False
+        return self.share(now) < (self.pct / 100.0)
+
+    def note_service(self, seconds: float) -> None:
+        self.service_s += max(0.0, seconds)
+
+    def reset(self, now: float | None = None) -> None:
+        self.service_s = 0.0
+        self.wall_start_s = now if now is not None else time.perf_counter()
+
+
+@dataclass
+class ShadowCounters:
+    """Everything the experiment needs to say where the time went."""
+
+    runnable_steps: int = 0
+    scheduled_steps: int = 0
+    yielded_steps: int = 0
+    resumed_steps: int = 0
+    publishes: int = 0
+    chunks: int = 0
+    service_s: float = 0.0
+
+    def as_dict(self) -> dict:
+        return {
+            "runnable_steps": self.runnable_steps,
+            "scheduled_steps": self.scheduled_steps,
+            "yielded_steps": self.yielded_steps,
+            "resumed_steps": self.resumed_steps,
+            "publishes": self.publishes,
+            "chunks": self.chunks,
+            "service_s": round(self.service_s, 6),
+        }
+
+
+@dataclass
+class ShadowJob:
+    """One session's dense re-read, extended rather than replaced as it grows."""
+
+    session_key: str
+    tokens: list[int]
+    target_tokens: int
+    block_size: int
+    publish_mode: PublishMode = PublishMode.PROGRESSIVE
+    committed_tokens: int = 0       # longest published canonical prefix
+    processed_tokens: int = 0       # dense tokens consumed this job, published or not
+    published_boundaries: list[int] = field(default_factory=list)
+    cancelled: bool = False
+    # Consecutive chunks that yielded without doing work. Bounded, because a
+    # yield that nothing ever satisfies is not a pause: the job stays live, the
+    # engine loop keeps stepping to serve it, and an idle server spins forever
+    # holding the job's whole prefill state resident.
+    consecutive_yields: int = 0
+    # Set when the dense pass has consumed the whole target. Tracked explicitly
+    # rather than compared against target_tokens: the prefill path holds back
+    # the final token for the generation kickoff, so processed_tokens legitimately
+    # tops out one short and a `>=` comparison never fires.
+    reached_target: bool = False
+    # Set by the scheduler; the opaque _PrefillState driving the dense chunks.
+    prefill_state: object | None = None
+
+    def note_reached_target(self) -> None:
+        self.reached_target = True
+
+    def extend(self, tokens: list[int]) -> bool:
+        """Grow the target append-only. Returns False if *tokens* is not a growth.
+
+        A turn that rewrites history rather than appending to it invalidates
+        everything already computed, so it is refused here and the caller
+        starts a new job instead of silently publishing state for a prefix the
+        session no longer has.
+        """
+        if len(tokens) <= self.target_tokens:
+            return False
+        if tokens[: self.target_tokens] != self.tokens[: self.target_tokens]:
+            return False
+        self.tokens = tokens
+        self.target_tokens = len(tokens)
+        self.reached_target = False
+        return True
+
+    def publishable_boundary(self) -> int:
+        """The boundary this job may publish now, or 0 if there is nothing to publish."""
+        if self.cancelled:
+            return 0
+        if self.publish_mode is PublishMode.TERMINAL:
+            if not self.done:
+                return 0
+            return safe_publish_boundary(
+                tokens_committed=self.processed_tokens, block_size=self.block_size
+            )
+        boundary = safe_publish_boundary(
+            tokens_committed=self.processed_tokens, block_size=self.block_size
+        )
+        return boundary if boundary > self.committed_tokens else 0
+
+    def note_published(self, boundary: int) -> None:
+        if boundary > self.committed_tokens:
+            self.committed_tokens = boundary
+            self.published_boundaries.append(boundary)
+
+    @property
+    def done(self) -> bool:
+        return self.reached_target or self.processed_tokens >= self.target_tokens
+
+
+def canonical_debt(*, prompt_tokens: int, longest_committed_prefix: int) -> int:
+    """The tokens a turn must recompute because no canonical state covers them."""
+    return max(0, prompt_tokens - max(0, longest_committed_prefix))
+
+
+def catch_up_ratio(
+    *, delta_committed_tokens: int, delta_required_context_tokens: int
+) -> float | None:
+    """Canonical progress per token of context growth.
+
+    ``None`` when the context did not grow, because a ratio against zero is not
+    a measurement of anything. Above 1.0 the shadow is gaining on the session;
+    below 1.0 the session is outrunning it.
+    """
+    if delta_required_context_tokens <= 0:
+        return None
+    return delta_committed_tokens / delta_required_context_tokens
+
+
+def shadow_is_runnable(
+    *,
+    enabled: bool,
+    budget: ShadowBudget,
+    has_job: bool,
+    waiting_requests: int,
+    running_requests: int,
+    prefilling_requests: int,
+    specprefill_active: bool,
+    inbound_requests: int,
+    consecutive_idle_steps: int,
+    min_idle_steps: int = 2,
+    now: float | None = None,
+) -> bool:
+    """Whether a shadow chunk may start on this step.
+
+    Every clause is a defect from the earlier prototype's safety review, or a
+    constraint read out of the runtime, written down as a condition rather than
+    as a comment:
+
+    - ``specprefill_active`` — SpecPrefill installs ``_OffsetAdjustedRoPE`` on
+      the *shared* model and keeps it installed until generation ends. A dense
+      forward taken while it is installed reads that request's position offset,
+      so the shadow must not run in that window at all.
+    - ``inbound_requests`` — a request is invisible to the scheduler until its
+      admission runs on the single-worker executor. Idleness judged from the
+      admitted lists alone starts a slice in front of a request that has
+      already arrived.
+    - ``consecutive_idle_steps`` — a slice holds the interpreter lock for its
+      whole duration, so back-to-back slices leave no window in which a request
+      can announce itself. Requiring two idle steps buys that window back at a
+      cost of one step interval per slice.
+    """
+    if not enabled or not has_job:
+        return False
+    if specprefill_active:
+        return False
+    if waiting_requests or running_requests or prefilling_requests or inbound_requests:
+        return False
+    if consecutive_idle_steps < min_idle_steps:
+        return False
+    return budget.allows(now)
+
+
+def apply_shadow_prefill_settings(scheduler_config: object, model_settings: object) -> None:
+    """Carry a model's three shadow-prefill knobs onto a shared ``SchedulerConfig``.
+
+    Mirrors how ``model_name``/``model_path`` are wired per model at engine
+    load: shadow prefill is scheduler-owned, not per-request, so its settings
+    live on the config object rather than flowing through per-call kwargs.
+    """
+    scheduler_config.shadow_prefill_enabled = bool(
+        getattr(model_settings, "shadow_prefill_enabled", False)
+    )
+    scheduler_config.shadow_prefill_budget_pct = float(
+        getattr(model_settings, "shadow_prefill_budget_pct", 0.0) or 0.0
+    )
+    scheduler_config.shadow_prefill_publish_mode = str(
+        getattr(model_settings, "shadow_prefill_publish_mode", "progressive")
+        or "progressive"
+    )
+
+
+def resolve_shadow_scheduler(engine: object) -> object | None:
+    """Find the real ``Scheduler`` behind an engine/engine-pool wrapper.
+
+    ``engine`` served from ``EnginePool`` does not expose ``scheduler``
+    directly; the scheduler is nested at ``engine._engine.engine.scheduler``
+    (mirrors ``EnginePool._resolve_scheduler_from_engine``). Try the direct
+    attribute first so a bare ``Scheduler`` (e.g. in tests) still works.
+    """
+    scheduler = getattr(engine, "scheduler", None)
+    if scheduler is not None:
+        return scheduler
+    try:
+        return engine._engine.engine.scheduler  # type: ignore[attr-defined]
+    except AttributeError:
+        return None
+
+
+def shadow_usage_fields(scheduler: object) -> dict | None:
+    """``shadow_``-prefixed usage telemetry from a scheduler, or ``None``.
+
+    Returns ``None`` (rather than a dict of zeros) whenever the scheduler has
+    no ``shadow_stats`` method or reports the feature disabled, so a build or
+    configuration without shadow prefill is distinguishable on the wire from
+    one that ran it and received no service.
+    """
+    stats_fn = getattr(scheduler, "shadow_stats", None)
+    if not callable(stats_fn):
+        return None
+    stats = stats_fn()
+    if not stats.get("enabled"):
+        return None
+    return {f"shadow_{key}": value for key, value in stats.items()}

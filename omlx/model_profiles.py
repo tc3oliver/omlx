@@ -92,6 +92,9 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "specprefill_draft_model",
     "specprefill_keep_pct",
     "specprefill_threshold",
+    "shadow_prefill_enabled",
+    "shadow_prefill_budget_pct",
+    "shadow_prefill_publish_mode",
     "index_cache_freq",
 )
 

@@ -72,6 +72,16 @@ from .prefill_boundaries import (
 from .prefill_progress import get_prefill_tracker
 from .prefill_transient_tracker import PrefillTransientTracker
 from .request import Request, RequestOutput, RequestStatus, SamplingParams
+from .shadow_prefill import (
+    MAX_CONSECUTIVE_YIELDS,
+    PublishMode,
+    ShadowBudget,
+    ShadowCounters,
+    ShadowJob,
+    canonical_debt,
+    safe_publish_boundary,
+    shadow_is_runnable,
+)
 from .speculative.processing_sampler import (
     MTPProcessingSampler,
     MTPProcessorContractError,
@@ -512,6 +522,9 @@ class _PrefillState:
     sm: Any = None
     per_row_lps: Any = None
     qwen4_gathered_core: bool | None = None
+    # Set only for a shadow prefill: the target this state was built for, so a
+    # chunk completing after the job grew can tell that its `done` is stale.
+    shadow_target_tokens: int | None = None
 
 
 @dataclass
@@ -1647,6 +1660,21 @@ class SchedulerConfig:
     gdn_ssd_pending_max_bytes: int = 512 * 1024 * 1024
     gdn_sidecar_state_dtype: str = "fp32"
 
+    # Progressive shadow prefill (EXP-003). A scheduler-owned dense re-read of
+    # a range a sparse prefill already served, run only while the scheduler is
+    # idle, publishing ordinary canonical cache state at block boundaries.
+    # Off by default: it spends foreground-capable compute and changes what the
+    # prefix cache contains, so it is opt-in per deployment.
+    shadow_prefill_enabled: bool = False
+    # Ceiling on the share of wall time the shadow may receive, in percent.
+    # A ceiling, not a reservation — actual service received is reported
+    # separately, because "got none" and "got some and it was not enough" are
+    # different outcomes.
+    shadow_prefill_budget_pct: float = 0.0
+    # "progressive" publishes at every safe boundary; "terminal" publishes only
+    # when the whole target completes.
+    shadow_prefill_publish_mode: str = "progressive"
+
     # Model identification (for cache isolation between different models)
     model_name: str = ""  # OpenAI API model name (e.g., "mlx-community/Llama-3.2-3B")
     model_path: str = ""  # Filesystem path to the model (e.g., "/cache/models--Org--Name/snapshots/abc123")
@@ -2065,6 +2093,47 @@ class Scheduler:
         self._draft_prefix_cache: Any | None = None
         # Track active specprefill request for RoPE cleanup
         self._specprefill_active_request_id: str | None = None
+
+        # ---- Progressive shadow prefill (EXP-003) ----------------------------
+        # One job per engine, single-flight: an append-only session extends the
+        # live job rather than starting a second one that would recompute the
+        # same prefix and race it to publication.
+        self._shadow_job: ShadowJob | None = None
+        # Snapshotted at construction, not polled. SchedulerConfig is a single
+        # object shared by every engine in the pool, so a scheduler that read
+        # these on every step would have the feature switched on and off under
+        # it whenever another model was loaded. This matches how model_name is
+        # consumed: at load time.
+        self._shadow_enabled_flag = bool(
+            getattr(self.config, "shadow_prefill_enabled", False)
+        )
+        self._shadow_publish_mode_value = (
+            PublishMode.TERMINAL
+            if str(getattr(self.config, "shadow_prefill_publish_mode", "progressive"))
+            == "terminal"
+            else PublishMode.PROGRESSIVE
+        )
+        self._shadow_budget = ShadowBudget(
+            pct=float(getattr(self.config, "shadow_prefill_budget_pct", 0.0) or 0.0)
+        )
+        self._shadow_counters = ShadowCounters()
+        # Steps in a row with nothing to do. A shadow chunk holds the
+        # interpreter lock for its whole duration, so starting one on the first
+        # idle step leaves no window in which an arriving request can announce
+        # itself.
+        self._consecutive_idle_steps = 0
+        # Requests that exist but whose admission has not run yet. Admission
+        # happens on the same single-worker executor as step(), so between the
+        # HTTP layer accepting a request and add_request() running, the
+        # scheduler's own lists say "idle" while a request is already waiting.
+        # Held with a deadline rather than as a bare counter: an entry that is
+        # never admitted must expire, or the shadow stays blocked forever
+        # (the liveness defect the earlier prototype had).
+        self._shadow_inbound: dict[str, float] = {}
+        self._shadow_inbound_ttl_s = 30.0
+        # Longest canonical prefix this engine has published for the live
+        # session, and the debt the last foreground turn carried.
+        self._shadow_last_debt: int | None = None
 
         # DEBUG-only prefix-cache divergence probe (issue #1003): recent
         # stored cache sequences, so a miss can be traced to the exact
@@ -8979,6 +9048,10 @@ class Scheduler:
                 max_depth=max_waiting,
             )
 
+        # Admission has reached the executor: the request is now visible in
+        # self.waiting, so the inbound marker has done its job.
+        self.note_admitted_request(request.request_id)
+
         # Tokenize if needed
         if request.prompt_token_ids is None:
             if isinstance(request.prompt, str):
@@ -10062,7 +10135,30 @@ class Scheduler:
             or self._deferred_clear_at is not None
             or self._pending_reclaim_request
             or self._pending_pressure_clear
+            or self._has_shadow_work()
         )
+
+    def _has_shadow_work(self) -> bool:
+        """Whether an unfinished shadow job needs the engine loop to keep stepping.
+
+        Without this the shadow can never run. The loop only calls step() while
+        has_requests() is true, so an engine that has just gone idle — which is
+        the only moment the shadow is allowed to run at all — stops stepping
+        before the shadow's idle-step requirement can ever be met. Deferred
+        Metal clears and enforcer reclaims are in this predicate for the same
+        reason.
+
+        This is deliberately narrow: it reports work only while a job is live,
+        has not reached its target, and the budget still allows service. A
+        finished or budget-exhausted job must not hold the loop awake, or an
+        idle server spins forever.
+        """
+        if not self._shadow_enabled():
+            return False
+        job = self._shadow_job
+        if job is None or job.cancelled or job.done:
+            return False
+        return self._shadow_budget.allows()
 
     def has_pending_route_preflight_cleanup(self) -> bool:
         """Return whether finished-request memory is still being reclaimed.
@@ -11845,6 +11941,14 @@ class Scheduler:
             _mtp_priming.release_request(self.model, request_id)
             request = self.running.get(request_id)
 
+            # A request that took the sparse route stores nothing, so the
+            # reusable dense prefix ends where it ended before this turn. Offer
+            # its prompt to the shadow, which is the only thing that will
+            # advance it.
+            if request is not None:
+                with suppress(Exception):
+                    self.note_shadow_candidate(request)
+
             # Store cache for future reuse (G2-async): submit to background
             # executor so the post-finish 28GB+ memcpy doesn't block response
             # streaming. The inference thread does mx.synchronize +
@@ -12692,6 +12796,580 @@ class Scheduler:
             eviction.reason,
         )
 
+    # ---------------------------------------------------------------- shadow
+    # Progressive shadow prefill (EXP-003).
+    #
+    # A sparse prefill serves its request and leaves the reusable dense prefix
+    # exactly where it was: _cleanup_finished refuses to extract a cache whose
+    # specprefill_indices is set, so no checkpoint is written, and every later
+    # turn recomputes the suffix the sparse turn did not canonicalize. The
+    # shadow is a dense re-read of that range, run as scheduler-owned work
+    # while nothing else is running, publishing through the ordinary store
+    # path so it inherits that path's locking and lifecycle rather than
+    # copying them.
+
+    def note_inbound_request(self, request_id: str) -> None:
+        """Record that a request exists before its admission runs.
+
+        Admission runs on the same single-worker executor as step(), so a
+        request accepted by the transport is invisible to the scheduler until
+        that hand-off completes. Without this the shadow reads its own lists,
+        believes the engine idle, and starts a chunk in front of a request that
+        had already arrived.
+        """
+        self._shadow_inbound[request_id] = time.monotonic()
+
+    def note_admitted_request(self, request_id: str) -> None:
+        self._shadow_inbound.pop(request_id, None)
+
+    def _shadow_inbound_count(self) -> int:
+        """Inbound requests that have not been admitted and have not expired.
+
+        The expiry is the difference between this and a bare counter. A request
+        that is counted inbound and then never admitted — cancelled in flight,
+        rejected before add_request, or lost to an exception — would otherwise
+        block the shadow for the life of the process.
+        """
+        if not self._shadow_inbound:
+            return 0
+        deadline = time.monotonic() - self._shadow_inbound_ttl_s
+        stale = [rid for rid, at in self._shadow_inbound.items() if at < deadline]
+        for rid in stale:
+            self._shadow_inbound.pop(rid, None)
+            logger.debug("Shadow: expiring stale inbound marker for %s", rid)
+        return len(self._shadow_inbound)
+
+    def _shadow_enabled(self) -> bool:
+        return bool(
+            self._shadow_enabled_flag
+            and self.block_aware_cache is not None
+            and self.config.paged_cache_block_size > 0
+        )
+
+    def _shadow_publish_mode(self) -> PublishMode:
+        return self._shadow_publish_mode_value
+
+    def shadow_stats(self) -> dict:
+        """Counters, the live debt, and the committed prefix. Never None fields.
+
+        Reported whether or not the shadow ran, so a run that received no
+        service is distinguishable from a build without the instrumentation.
+        """
+        job = self._shadow_job
+        stats = self._shadow_counters.as_dict()
+        stats.update(
+            {
+                "enabled": self._shadow_enabled(),
+                "budget_pct": self._shadow_budget.pct,
+                "service_share": round(self._shadow_budget.share(), 6),
+                "committed_tokens": job.committed_tokens if job else 0,
+                # The experiment's primary state metric, named as such rather
+                # than left to be inferred from committed_tokens.
+                "longest_canonical_prefix_tokens": (
+                    job.committed_tokens if job else 0
+                ),
+                "target_tokens": job.target_tokens if job else 0,
+                "processed_tokens": job.processed_tokens if job else 0,
+                "canonical_debt_tokens": (
+                    self._shadow_last_debt if self._shadow_last_debt is not None else 0
+                ),
+            }
+        )
+        return stats
+
+    def note_shadow_candidate(self, request: Any) -> None:
+        """Offer a finished request's prompt to the shadow.
+
+        Only a request that actually took the sparse route leaves debt behind,
+        so only that request creates work here. Growth is single-flight: an
+        append extends the live job, and anything that is not an append
+        replaces it, because publishing canonical state for a prefix the
+        session no longer has is the failure the placeholder rejection exists
+        to prevent.
+        """
+        if not self._shadow_enabled():
+            return
+        if getattr(request, "specprefill_indices", None) is None:
+            return
+        if self._model_has_unreconstructible_cache():
+            return
+
+        tokens = list(getattr(request, "prompt_token_ids", None) or [])
+        block = self.config.paged_cache_block_size
+        # Only whole blocks are publishable, so only whole blocks are targeted.
+        target = (len(tokens) // block) * block
+        if target <= 0:
+            return
+        tokens = tokens[:target]
+
+        self._shadow_last_debt = canonical_debt(
+            prompt_tokens=len(getattr(request, "prompt_token_ids", None) or []),
+            longest_committed_prefix=(
+                self._shadow_job.committed_tokens if self._shadow_job else 0
+            ),
+        )
+
+        job = self._shadow_job
+        if job is not None and not job.cancelled and job.extend(tokens):
+            logger.debug(
+                "Shadow: extended job to %d tokens (committed %d)",
+                job.target_tokens,
+                job.committed_tokens,
+            )
+            return
+
+        if job is not None:
+            self._shadow_drop_job("replaced")
+        self._shadow_job = ShadowJob(
+            session_key=str(getattr(request, "request_id", "shadow")),
+            tokens=tokens,
+            target_tokens=target,
+            block_size=block,
+            publish_mode=self._shadow_publish_mode(),
+        )
+        logger.info(
+            "Shadow: queued dense re-read of %d tokens (mode=%s, budget=%.1f%%)",
+            target,
+            self._shadow_job.publish_mode.value,
+            self._shadow_budget.pct,
+        )
+
+    def cancel_shadow_work(self, reason: str = "cancelled") -> bool:
+        """Drop any live shadow job and stop reporting shadow work.
+
+        Shadow work counts towards ``has_requests()`` so the engine loop keeps
+        stepping while a job is live. The unload path drains on the same
+        predicate, so without a way to cancel, an engine with a live shadow job
+        never becomes quiescent: the unload is queued "until active scheduler
+        work drains", it never drains, and every later request to that model is
+        refused with 409 while the pending marker is installed. Background work
+        must never be the reason a model cannot be unloaded.
+        """
+        if self._shadow_job is None:
+            return False
+        self._shadow_drop_job(reason)
+        return True
+
+    def _shadow_drop_job(self, reason: str) -> None:
+        """Release a job's cache footprint. Published blocks are not unpublished.
+
+        The dropped job's own request entry and paged blocks must go back, or a
+        cancelled job leaves block refs the cache can never reclaim. What it
+        already published stays published: it is ordinary canonical state and
+        the next request is entitled to restore from it.
+        """
+        job = self._shadow_job
+        if job is None:
+            return
+        job.cancelled = True
+        state = job.prefill_state
+        rid = self._shadow_request_id(job)
+        if state is not None:
+            job.prefill_state = None
+        self._drop_boundary_snapshots_for_request(rid)
+        self._release_paged_cache_for_request(rid)
+        self.requests.pop(rid, None)
+        self._prefix_cache_prepared.discard(rid)
+        get_prefill_tracker().remove(rid)
+        self._shadow_job = None
+        logger.info(
+            "Shadow: dropped job (%s) after %d/%d tokens, %d committed",
+            reason,
+            job.processed_tokens,
+            job.target_tokens,
+            job.committed_tokens,
+        )
+
+    @staticmethod
+    def _shadow_request_id(job: ShadowJob) -> str:
+        return f"shadow:{job.session_key}"
+
+    def _specprefill_rope_installed(self) -> bool:
+        """Whether a SpecPrefill RoPE wrapper is installed on the shared model.
+
+        `_specprefill_active_request_id` is bookkeeping and is not a reliable
+        answer to this question: `_requeue_or_fail_prefill` clears it without calling
+        `cleanup_rope`, and `_unwrap_rope` documents the leftover wrapper as an
+        expected state. A dense forward taken while the wrapper is installed
+        reads another request's position offset, and the shadow would then
+        publish positionally wrong KV as ordinary canonical state — the one
+        failure this design exists to make impossible. So ask the model.
+        """
+        if self._specprefill_active_request_id is not None:
+            return True
+        try:
+            from .patches.specprefill import (
+                _find_attention_layers,
+                _get_attn_module,
+            )
+
+            layers = _find_attention_layers(self.model) or ()
+        except Exception:  # noqa: BLE001
+            # If the model cannot be inspected, the safe answer is "installed".
+            return True
+        for _idx, layer in layers:
+            attn = _get_attn_module(layer)
+            rope = getattr(attn, "rope", None) if attn is not None else None
+            if rope is not None and type(rope).__name__ in (
+                "_OffsetAdjustedRoPE",
+                "_PositionMappedRoPE",
+            ):
+                return True
+        return False
+
+    def _shadow_runnable(self) -> bool:
+        return shadow_is_runnable(
+            enabled=self._shadow_enabled(),
+            budget=self._shadow_budget,
+            has_job=self._shadow_job is not None and not self._shadow_job.cancelled,
+            waiting_requests=len(self.waiting),
+            running_requests=len(self.running),
+            prefilling_requests=len(self.prefilling),
+            specprefill_active=self._specprefill_rope_installed(),
+            inbound_requests=self._shadow_inbound_count(),
+            consecutive_idle_steps=self._consecutive_idle_steps,
+        )
+
+    def _shadow_begin_state(self, job: ShadowJob) -> Any:
+        """Build the dense prefill state for *job*, reusing canonical state.
+
+        The shadow restores whatever canonical prefix already exists before it
+        starts, so it re-reads only the range no checkpoint covers. Without
+        this it would recompute the whole prompt every time the job restarts,
+        which is duplicated work charged against the same budget.
+        """
+        rid = self._shadow_request_id(job)
+        # A job restarts whenever it is extended or resumed. Without dropping
+        # these two markers the prefix-cache preparation returns early, the
+        # request keeps a null prompt_cache, and the shadow re-reads the whole
+        # prompt from token zero with base_size 0 — charged to the same budget
+        # it is supposed to be spending on new tokens.
+        self._prefix_cache_prepared.discard(rid)
+        get_prefill_tracker().remove(rid)
+        request = Request(
+            request_id=rid,
+            prompt=None,
+            prompt_token_ids=list(job.tokens),
+            sampling_params=SamplingParams(max_tokens=1),
+        )
+        # The shadow never samples and never emits a token; it exists only for
+        # what it leaves in the cache.
+        request.specprefill_indices = None
+        request._specprefill_enabled = False
+        request.is_shadow = True
+        self.requests[rid] = request
+        self._prepare_prefix_cache_for_request(request)
+
+        tokens_to_process = request.remaining_tokens or list(job.tokens)
+        cache_to_use = request.prompt_cache
+        if cache_to_use is None:
+            cache_to_use = make_prompt_cache(self.model)
+        if len(tokens_to_process) < 2:
+            return None
+        state = self._begin_prefill(request, tokens_to_process, cache_to_use)
+        # Remember which target this state was built for, so a chunk that
+        # finishes after the job was extended can tell that its `done` is stale.
+        state.shadow_target_tokens = job.target_tokens
+        job.processed_tokens = max(job.processed_tokens, request.cached_tokens or 0)
+        job.note_published(
+            safe_publish_boundary(
+                tokens_committed=request.cached_tokens or 0,
+                block_size=job.block_size,
+            )
+        )
+        return state
+
+    def _shadow_step(self) -> bool:
+        """Advance the shadow by at most one chunk. Returns True if it ran.
+
+        One chunk per step, the same grain the foreground chunked prefill uses,
+        because a chunk cannot be interrupted once it is handed to the model
+        and the budget can only be enforced between chunks.
+        """
+        job = self._shadow_job
+        if job is None:
+            return False
+
+        if job.prefill_state is None:
+            try:
+                job.prefill_state = self._shadow_begin_state(job)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Shadow: could not start dense re-read: %s", e)
+                self._shadow_drop_job("start_failed")
+                return False
+            if job.prefill_state is None:
+                self._shadow_drop_job("nothing_to_do")
+                return False
+            self._shadow_counters.resumed_steps += 1
+
+        state = job.prefill_state
+        started = time.perf_counter()
+        try:
+            done = self._step_prefill_chunk(state)
+        except _PrefillEvictionNeeded:
+            # The adaptive throttle wants headroom before the next chunk. That
+            # is a pause, not a failure: the job keeps its state and its
+            # published prefix, and retries on a later idle step. Dropping here
+            # is what made the shadow lose a 12,288-token prefix to a transient
+            # memory reading. But nothing the shadow does satisfies the
+            # throttle, so the pause is bounded — otherwise the job stays live,
+            # the loop keeps stepping to serve it, and an idle engine spins.
+            Scheduler._clear_cache(self)
+            self._shadow_note_yield(job, "the prefill memory throttle")
+            return False
+        except _PrefillAbortedError:
+            Scheduler._clear_cache(self)
+            self._shadow_note_yield(job, "an aborted chunk")
+            return False
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Shadow: chunk failed, dropping job: %s", e)
+            Scheduler._clear_cache(self)
+            self._shadow_drop_job("chunk_failed")
+            return False
+        finally:
+            elapsed = time.perf_counter() - started
+            self._shadow_budget.note_service(elapsed)
+            self._shadow_counters.service_s += elapsed
+
+        self._shadow_counters.chunks += 1
+        self._shadow_counters.scheduled_steps += 1
+        job.consecutive_yields = 0
+        job.processed_tokens = state.base_size + state.tokens_processed
+
+        if job.target_tokens > getattr(state, "shadow_target_tokens", job.target_tokens):
+            # The job was extended while this chunk was in flight. The state was
+            # built from the old token list and will report `done` at the old
+            # target, so believing it here would finish the job and leave the
+            # appended range unread until some later turn happened to extend
+            # again. Retire the state and let the next idle window rebuild it
+            # over the longer target, reusing what has been published.
+            logger.debug(
+                "Shadow: job extended to %d during a chunk; rebuilding state",
+                job.target_tokens,
+            )
+            job.prefill_state = None
+            return True
+
+        boundary = job.publishable_boundary()
+        if boundary:
+            self._shadow_publish(job, boundary, state)
+
+        if done:
+            job.note_reached_target()
+            self._shadow_finish(job, state)
+        return True
+
+    def _shadow_note_yield(self, job: ShadowJob, reason: str) -> None:
+        """Count a chunk that did not run, and give up after too many."""
+        self._shadow_counters.yielded_steps += 1
+        job.consecutive_yields += 1
+        if job.consecutive_yields >= MAX_CONSECUTIVE_YIELDS:
+            logger.info(
+                "Shadow: giving up after %d consecutive yields to %s "
+                "(%d tokens committed)",
+                job.consecutive_yields,
+                reason,
+                job.committed_tokens,
+            )
+            self._shadow_drop_job("yield_limit")
+        else:
+            logger.info("Shadow: yielding a chunk to %s", reason)
+
+    def _shadow_publish(self, job: ShadowJob, boundary: int, state: Any) -> None:
+        """Hand a boundary-aligned canonical prefix to the ordinary store path.
+
+        Three conditions are re-checked here rather than trusted from queue
+        time, because the model, the cache and the alignment can all change
+        between a job being queued and a block being published:
+
+        - the model's cache must still be reconstructible;
+        - the boundary must be exactly where the live state sits, so the
+          stored block is the state at its own end rather than a state that
+          has already ingested tokens past it;
+        - the prefix cache must still exist.
+
+        A hybrid model's non-sliceable layers cannot be stored from the live
+        cache alone: every block but the last would get a placeholder, and a
+        later restore would walk back to nothing or be rejected outright. The
+        per-block state lives in the boundary snapshots this job's own chunks
+        captured, so the payload is assembled from those. An earlier version of
+        this method passed no snapshots, and the store stopped at zero tokens
+        while the log line above it said the prefix had been published — which
+        is why nothing below trusts the call and everything checks the result.
+        """
+        if self.block_aware_cache is None:
+            return
+        if self._model_has_unreconstructible_cache():
+            logger.info("Shadow: refusing to publish, cache is unreconstructible")
+            self._shadow_drop_job("unreconstructible")
+            return
+        live_tokens = state.base_size + state.tokens_processed
+        if live_tokens != boundary:
+            logger.debug(
+                "Shadow: skipping publish, live state at %d is not the boundary %d",
+                live_tokens,
+                boundary,
+            )
+            return
+
+        rid = self._shadow_request_id(job)
+        tokens = list(job.tokens[:boundary])
+
+        override = self._get_boundary_store_override(rid, tokens)
+        logger.debug(
+            "Shadow: publishing %d tokens from %s",
+            boundary,
+            "a boundary snapshot" if override is not None else "the live cache",
+        )
+        if override is not None:
+            tokens, extracted, model_cache_config, snapshots = override
+        elif self._detect_boundary_snapshot_need():
+            # Non-sliceable state with no snapshot to store it from. Publishing
+            # the live cache here would write placeholders for every block but
+            # the last, so there is nothing safe to publish yet.
+            logger.debug(
+                "Shadow: no boundary snapshot available at %d tokens, not publishing",
+                boundary,
+            )
+            return
+        else:
+            snapshots = None
+            try:
+                with mx.stream(self._stream):
+                    extracted, model_cache_config = self._extract_cache_states(
+                        state.cache
+                    )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Shadow: could not extract state to publish: %s", e)
+                return
+            if not extracted:
+                return
+
+        try:
+            with mx.stream(self._stream):
+                arrays = self._collect_arrays_from_extracted_cache(extracted)
+                if snapshots is not None:
+                    # The override returns either a {token_count: cache} mapping
+                    # or a lazy provider; the completion path iterates the
+                    # provider, so this does too rather than assuming a dict.
+                    iter_snapshots = getattr(
+                        snapshots, "iter_in_memory_extracted", None
+                    )
+                    members = (
+                        iter_snapshots()
+                        if callable(iter_snapshots)
+                        else (snapshots.values() if hasattr(snapshots, "values") else ())
+                    )
+                    for snapshot in members:
+                        arrays.extend(
+                            self._collect_arrays_from_extracted_cache(snapshot)
+                        )
+                if arrays:
+                    # FULL eval on the owner thread. The store worker slices and
+                    # views these buffers; a lazy op left for it re-dispatches to
+                    # this thread's stream index, which does not exist there.
+                    mx.eval(*arrays)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Shadow: could not materialize state to publish: %s", e)
+            return
+
+        try:
+            # Through the ordinary worker, which holds _mx_buffer_access_lock
+            # for its buffer access. `retain_request_entry` keeps the job's
+            # block table registered: the worker's normal tail releases the
+            # blocks for eviction and drops the request entry, which is right
+            # once at request completion and wrong at every boundary of a job
+            # that is still running. Dropping the entry makes the next publish
+            # re-serialize the whole prefix instead of appending to it, and
+            # releasing the blocks lets the prefix the job is still building on
+            # be evicted underneath it.
+            block_table = self._async_store_cache_worker(
+                rid,
+                tokens,
+                extracted,
+                model_cache_config,
+                snapshots,
+                None,
+                None,
+                None,
+                not self._bypass_hot_cache_under_pressure(),
+                retain_request_entry=not job.done,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Shadow: publish failed at %d tokens: %s", boundary, e)
+            return
+
+        stored = len(getattr(block_table, "block_ids", None) or []) * job.block_size
+        if stored <= job.committed_tokens:
+            # The store declined, or wrote no more than the last one did. Say so
+            # rather than recording a commit the cache cannot honour.
+            logger.warning(
+                "Shadow: store at %d tokens persisted %d tokens; not counted",
+                boundary,
+                stored,
+            )
+            return
+
+        published = min(boundary, stored)
+        job.note_published(published)
+        self._shadow_counters.publishes += 1
+        logger.info(
+            "Shadow: published canonical prefix at %d tokens (%s, store reported %d)",
+            published,
+            job.publish_mode.value,
+            stored,
+        )
+
+    def _shadow_finish(self, job: ShadowJob, state: Any) -> None:
+        if job.publish_mode is PublishMode.TERMINAL:
+            boundary = job.publishable_boundary()
+            if boundary:
+                self._shadow_publish(job, boundary, state)
+        logger.info(
+            "Shadow: target reached at %d tokens, %d committed",
+            job.processed_tokens,
+            job.committed_tokens,
+        )
+        job.prefill_state = None
+        rid = self._shadow_request_id(job)
+        self._drop_boundary_snapshots_for_request(rid)
+        self.requests.pop(rid, None)
+        self._prefix_cache_prepared.discard(rid)
+        get_prefill_tracker().remove(rid)
+        # A finished job published its last boundary with retain_request_entry
+        # false, so its blocks are already released and its entry dropped.
+        # The job itself stays so a later turn can extend it rather than
+        # restart it from nothing.
+
+    def _shadow_foreground_busy(self) -> bool:
+        """Foreground work only.
+
+        Deliberately not ``has_requests()``: that predicate now reports the
+        shadow's own job as work, so using it here would let the shadow reset
+        its own idle counter on every step and never become runnable.
+        """
+        return bool(
+            self.waiting
+            or self.prefilling
+            or self.running
+            or self._pending_async_removes
+            or self._pending_reclaim_request
+            or self._specprefill_rope_installed()
+        )
+
+    def _shadow_note_step(self, did_foreground_work: bool) -> None:
+        """Track idle steps and yield the shadow the moment work appears."""
+        if (
+            did_foreground_work
+            or self._shadow_foreground_busy()
+            or self._shadow_inbound_count()
+        ):
+            if self._consecutive_idle_steps and self._shadow_job is not None:
+                self._shadow_counters.yielded_steps += 1
+            self._consecutive_idle_steps = 0
+            return
+        self._consecutive_idle_steps += 1
+
     def step(self) -> SchedulerOutput:
         """
         Execute one scheduling step with automatic error recovery.
@@ -12990,6 +13668,32 @@ class Scheduler:
 
         self._publish_admin_snapshot()
 
+        # Progressive shadow prefill. Last in the step on purpose: every
+        # foreground decision above has already been made, so the idle
+        # judgement below is about this step's real outcome rather than a
+        # prediction of it. A chunk runs only when the engine had nothing to
+        # do for two consecutive steps; the second step is the window in which
+        # an arriving request can announce itself, which a back-to-back slice
+        # would otherwise never leave open.
+        if self._shadow_enabled():
+            self._shadow_note_step(bool(output.has_work))
+            if self._shadow_runnable():
+                self._shadow_counters.runnable_steps += 1
+                if self._shadow_step():
+                    output.has_work = True
+                    # A shadow chunk is work, so the engine loop keeps stepping
+                    # rather than sleeping between chunks — but it resets the
+                    # idle run, so the next chunk waits for its own window.
+                    self._consecutive_idle_steps = 0
+            elif self._shadow_job is not None and not self._shadow_job.cancelled:
+                # Distinguish "no service because the budget is spent" from
+                # "no service because the engine was never idle".
+                if (
+                    not self._shadow_foreground_busy()
+                    and not self._shadow_inbound_count()
+                ):
+                    self._shadow_counters.runnable_steps += 1
+
         return output
 
     def _publish_admin_snapshot(self) -> None:
@@ -13046,6 +13750,7 @@ class Scheduler:
 
     def reset(self) -> None:
         """Reset the scheduler state."""
+        self.cancel_shadow_work("reset")
         _mtp_priming.clear_owned(getattr(self, "model", None))
         with suppress(Exception):
             get_decode_activity().remove(self._decode_activity_key)
@@ -13190,6 +13895,7 @@ class Scheduler:
         Flushes hot cache to SSD and closes the background writer.
         paged SSD cache files are NOT cleared to allow reuse on reload.
         """
+        self.cancel_shadow_work("shutdown")
         teardown = getattr(self, "_engine_teardown", None)
         _mtp_priming.clear_owned(getattr(self, "model", None))
         logger.info("Scheduler shutdown initiated...")
