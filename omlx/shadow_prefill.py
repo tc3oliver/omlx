@@ -140,6 +140,11 @@ class ShadowJob:
     committed_tokens: int = 0       # longest published canonical prefix
     processed_tokens: int = 0       # dense tokens consumed this job, published or not
     published_boundaries: list[int] = field(default_factory=list)
+    # Identity of the BlockAwarePrefixCache that served the originating
+    # request. A job is bound to it for its whole life: one served model can
+    # present more than one prefix-cache instance, and state published into the
+    # instance that did not serve the request is valid, durable and invisible.
+    serving_cache_id: int | None = None
     cancelled: bool = False
     # Consecutive chunks that yielded without doing work. Bounded, because a
     # yield that nothing ever satisfies is not a pause: the job stays live, the

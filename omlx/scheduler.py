@@ -2579,6 +2579,17 @@ class Scheduler:
         threading.RLock so concurrent access from main and worker is safe.
         """
         self._store_cache_thread_id = threading.get_ident()
+        from . import shadow_trace as _shadow_trace
+
+        if _shadow_trace.enabled():
+            _shadow_trace.record(
+                "store.worker",
+                request_id=request_id,
+                scheduler_id=id(self),
+                cache_id=id(self.block_aware_cache),
+                tokens=len(token_sequence_to_store or []),
+                retain=retain_request_entry,
+            )
         try:
             # Hold _mx_buffer_access_lock across the worker's mx-buffer
             # access. store_cache eventually drives _extract_tensor_bytes,
@@ -8787,6 +8798,30 @@ class Scheduler:
         if request.request_id in self._prefix_cache_prepared:
             return
 
+        # Record which prefix-cache instance is serving this request. One
+        # served model can present more than one, and a later reader needs to
+        # know which one a restore would actually consult. Recorded as a set,
+        # because a request can be prepared by more than one instance and the
+        # last writer is not necessarily the one that serves the restore.
+        if self.block_aware_cache is not None:
+            request._serving_prefix_cache_id = id(self.block_aware_cache)
+            seen = getattr(request, "_prepared_prefix_cache_ids", None)
+            if seen is None:
+                seen = []
+                request._prepared_prefix_cache_ids = seen
+            if id(self.block_aware_cache) not in seen:
+                seen.append(id(self.block_aware_cache))
+            from . import shadow_trace as _st
+
+            if _st.enabled():
+                _st.record(
+                    "request.prepared",
+                    request_id=str(getattr(request, "request_id", "")),
+                    scheduler_id=id(self),
+                    cache_id=id(self.block_aware_cache),
+                    prepared_so_far=list(seen),
+                )
+
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         minimum_prefix = (
             prefix_hook(request.prompt_token_ids) if callable(prefix_hook) else 0
@@ -8801,6 +8836,7 @@ class Scheduler:
         ):
             # Use paged cache
             fetch_started = time.perf_counter()
+            _st_tokens_in = len(request.prompt_token_ids or [])
             with self._phase_timer("prefix_cache_lookup"):
                 block_table, remaining = self.block_aware_cache.fetch_cache(
                     request.request_id,
@@ -8812,6 +8848,19 @@ class Scheduler:
                     extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
                 )
             fetch_ms = (time.perf_counter() - fetch_started) * 1000.0
+            from . import shadow_trace as _st
+
+            if _st.enabled():
+                _st.record(
+                    "foreground.fetch",
+                    request_id=request.request_id,
+                    scheduler_id=id(self),
+                    cache_id=id(self.block_aware_cache),
+                    prompt_tokens=_st_tokens_in,
+                    matched_tokens=getattr(block_table, "num_tokens", 0),
+                    matched_blocks=len(getattr(block_table, "block_ids", None) or []),
+                    remaining=len(remaining) if remaining is not None else None,
+                )
             # A split GDN sidecar represents state at a full block boundary.
             # Exact-hit generation needs N-1 state, which Arrays/GDN cannot
             # produce by trimming one token. Re-prefill only the final block.
@@ -12887,11 +12936,46 @@ class Scheduler:
         session no longer has is the failure the placeholder rejection exists
         to prevent.
         """
+        from . import shadow_trace as _shadow_trace
+
+        def _decline(reason: str) -> None:
+            if _shadow_trace.enabled():
+                _shadow_trace.record(
+                    "shadow.candidate",
+                    accepted=False,
+                    reason=reason,
+                    scheduler_id=id(self),
+                    cache_id=id(self.block_aware_cache),
+                    enabled_flag=self._shadow_enabled_flag,
+                    served_by=getattr(request, "_serving_prefix_cache_id", None),
+                    sparse=getattr(request, "specprefill_indices", None) is not None,
+                    request_id=str(getattr(request, "request_id", "")),
+                )
+
         if not self._shadow_enabled():
+            _decline("not_enabled")
             return
         if getattr(request, "specprefill_indices", None) is None:
+            _decline("not_sparse")
             return
         if self._model_has_unreconstructible_cache():
+            _decline("unreconstructible")
+            return
+
+        # Bind to the instance that served this request, and refuse the job
+        # outright when this scheduler is not that one. Publishing into a
+        # prefix cache the request never touched produces canonical state that
+        # is valid, durable and unreachable.
+        serving_cache_id = getattr(request, "_serving_prefix_cache_id", None)
+        if serving_cache_id is None or serving_cache_id != id(self.block_aware_cache):
+            _decline("not_serving_cache")
+            logger.debug(
+                "Shadow: declining %s, this scheduler's prefix cache did not "
+                "serve it (served=%s, here=%s)",
+                getattr(request, "request_id", "?"),
+                serving_cache_id,
+                id(self.block_aware_cache),
+            )
             return
 
         tokens = list(getattr(request, "prompt_token_ids", None) or [])
@@ -12926,6 +13010,7 @@ class Scheduler:
             target_tokens=target,
             block_size=block,
             publish_mode=self._shadow_publish_mode(),
+            serving_cache_id=serving_cache_id,
         )
         from . import shadow_trace as _shadow_trace
 
@@ -13210,6 +13295,22 @@ class Scheduler:
         """
         if self.block_aware_cache is None:
             return
+        if (
+            job.serving_cache_id is not None
+            and job.serving_cache_id != id(self.block_aware_cache)
+        ):
+            # The prefix-cache instance changed under the job. Anything
+            # published now would land somewhere the serving restore path does
+            # not look, so fail closed rather than write unreachable state and
+            # count it.
+            logger.warning(
+                "Shadow: refusing to publish, serving prefix cache changed "
+                "(bound=%s, now=%s)",
+                job.serving_cache_id,
+                id(self.block_aware_cache),
+            )
+            self._shadow_drop_job("serving_cache_changed")
+            return
         if self._model_has_unreconstructible_cache():
             logger.info("Shadow: refusing to publish, cache is unreconstructible")
             self._shadow_drop_job("unreconstructible")
@@ -13341,14 +13442,67 @@ class Scheduler:
             return
 
         published = min(boundary, stored)
+
+        # The invariant this experiment turns on:
+        #     canonical_committed_tokens <= independently_restorable_tokens
+        # A store that reports success is not evidence of canonical
+        # publication. The counter advances only after the ordinary matching
+        # path, on the serving cache, can actually see the boundary.
+        restorable = self._shadow_readback_tokens(job, tokens)
+        if _shadow_trace.enabled():
+            _shadow_trace.record(
+                "shadow.readback",
+                request_id=rid,
+                boundary=boundary,
+                store_reported=stored,
+                independently_restorable=restorable,
+            )
+        if restorable < published:
+            logger.warning(
+                "Shadow: %d tokens published but only %d are restorable by the "
+                "serving path; not counted",
+                published,
+                restorable,
+            )
+            return
+
         job.note_published(published)
         self._shadow_counters.publishes += 1
         logger.info(
-            "Shadow: published canonical prefix at %d tokens (%s, store reported %d)",
+            "Shadow: published canonical prefix at %d tokens (%s, store %d, "
+            "independently restorable %d)",
             published,
             job.publish_mode.value,
             stored,
+            restorable,
         )
+
+    def _shadow_readback_tokens(self, job: ShadowJob, tokens: list[int]) -> int:
+        """Tokens the ordinary matching path can resolve for *tokens*, right now.
+
+        Uses the serving cache's own `fetch_cache`, which is the same lookup a
+        real request takes, under a throwaway request id that is released
+        immediately. It answers "would a request see this?", which is the only
+        sense in which a boundary is published.
+        """
+        cache = self.block_aware_cache
+        if cache is None or not tokens:
+            return 0
+        probe_id = f"shadow-readback:{job.session_key}"
+        try:
+            block_table, remaining = cache.fetch_cache(probe_id, list(tokens))
+        except Exception as e:  # noqa: BLE001
+            logger.debug("Shadow: read-back probe failed: %s", e)
+            return 0
+        finally:
+            with suppress(Exception):
+                cache.release_cache(probe_id)
+            with suppress(Exception):
+                cache.clear_request_entry(probe_id)
+        matched = getattr(block_table, "num_tokens", 0) or 0
+        if remaining is not None:
+            matched = max(matched, len(tokens) - len(remaining))
+        return int(matched)
 
     def _shadow_finish(self, job: ShadowJob, state: Any) -> None:
         if job.publish_mode is PublishMode.TERMINAL:
