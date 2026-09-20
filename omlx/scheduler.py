@@ -2474,7 +2474,8 @@ class Scheduler:
         extra_key_token_start: int | None,
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None,
         hot_cache_write_back: bool = True,
-    ) -> None:
+        retain_request_entry: bool = False,
+    ) -> Any:
         """Run store_cache + paged_cache cleanup off the inference thread.
 
         Pre-conditions enforced by the caller (_cleanup_finished):
@@ -2544,12 +2545,24 @@ class Scheduler:
                     )
             if block_table is None and self.paged_cache_manager is not None:
                 block_table = self.paged_cache_manager.get_block_table(request_id)
-            if block_table and self.paged_cache_manager is not None:
-                self.paged_cache_manager.release_for_eviction(block_table.block_ids)
-            if self.block_aware_cache is not None:
-                self.block_aware_cache.clear_request_entry(request_id)
+            # A caller that is still writing to this request id keeps its block
+            # table and its refs; it releases them when it finishes or is
+            # dropped. Every ordinary completion takes the branch below.
+            if not retain_request_entry:
+                if block_table and self.paged_cache_manager is not None:
+                    self.paged_cache_manager.release_for_eviction(
+                        block_table.block_ids
+                    )
+                if self.block_aware_cache is not None:
+                    self.block_aware_cache.clear_request_entry(request_id)
+            # Returned so a caller that needs to know whether anything was
+            # actually persisted can ask. The completion path ignores it; the
+            # shadow does not, because a store that stopped at zero tokens and
+            # a store that wrote the whole prefix look identical otherwise.
+            return block_table
         except Exception as e:
             logger.warning("Async store_cache failed for %s: %s", request_id, e)
+        return None
 
     def _drain_pending_async_removes(self) -> bool:
         """Process deferred batch_generator.remove() calls from prior steps.
