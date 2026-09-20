@@ -12927,6 +12927,17 @@ class Scheduler:
             block_size=block,
             publish_mode=self._shadow_publish_mode(),
         )
+        from . import shadow_trace as _shadow_trace
+
+        if _shadow_trace.enabled():
+            _shadow_trace.record(
+                "shadow.queued",
+                scheduler_id=id(self),
+                cache_id=id(self.block_aware_cache),
+                config_gdn_split=getattr(self.config, "gdn_ssd_split_enabled", None),
+                source_request_id=str(getattr(request, "request_id", "")),
+                target=target,
+            )
         logger.info(
             "Shadow: queued dense re-read of %d tokens (mode=%s, budget=%.1f%%)",
             target,
@@ -13300,6 +13311,25 @@ class Scheduler:
             return
 
         stored = len(getattr(block_table, "block_ids", None) or []) * job.block_size
+        from . import shadow_trace as _shadow_trace
+
+        if _shadow_trace.enabled():
+            _shadow_trace.record(
+                "shadow.publish",
+                scheduler_id=id(self),
+                cache_id=id(self.block_aware_cache),
+                config_id=id(self.config),
+                config_gdn_split=getattr(self.config, "gdn_ssd_split_enabled", None),
+                request_id=rid,
+                boundary=boundary,
+                tokens=len(tokens),
+                used_override=override is not None,
+                snapshots_type=type(snapshots).__name__,
+                block_ids=list(getattr(block_table, "block_ids", None) or []),
+                block_table_tokens=getattr(block_table, "num_tokens", None),
+                stored_from_block_ids=stored,
+                committed_before=job.committed_tokens,
+            )
         if stored <= job.committed_tokens:
             # The store declined, or wrote no more than the last one did. Say so
             # rather than recording a commit the cache cannot honour.

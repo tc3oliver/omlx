@@ -830,6 +830,31 @@ class BlockAwarePrefixCache(CacheManager):
             ]
 
         split_gdn_layout = self._gdn_split_layout_supported(layer_cache_types)
+        from .. import shadow_trace as _shadow_trace
+
+        if _shadow_trace.enabled():
+            _shadow_trace.record(
+                "store.begin",
+                cache_id=id(self),
+                paged_cache_id=id(self.paged_cache),
+                model_name=self.paged_cache.model_name,
+                ssd_manager_id=id(self.paged_ssd_cache),
+                request_id=request_id,
+                tokens=len(tokens),
+                split_gdn_layout=split_gdn_layout,
+                gdn_split_flag=self._gdn_ssd_split_enabled,
+                layer_cache_types=layer_cache_types,
+                block_size=self.block_size,
+                snapshots_type=type(boundary_snapshots).__name__,
+                snapshots_has_commit=callable(
+                    getattr(boundary_snapshots, "commit_gdn_checkpoint", None)
+                ),
+                snapshot_boundaries=(
+                    sorted(boundary_snapshots.keys())
+                    if hasattr(boundary_snapshots, "keys")
+                    else None
+                ),
+            )
 
         # Get or create block table
         block_table = self.paged_cache.get_block_table(request_id)
@@ -1057,6 +1082,14 @@ class BlockAwarePrefixCache(CacheManager):
                             layer_cache_types,
                             layer_meta_states,
                         )
+                        if _shadow_trace.enabled():
+                            _shadow_trace.record(
+                                "store.block.dedup_checkpoint",
+                                request_id=request_id,
+                                block_hash=existing_block.block_hash,
+                                boundary_tc=global_end,
+                                committed=checkpoint_committed,
+                            )
                         if not checkpoint_committed:
                             logger.warning(
                                 "Stopping split-GDN prefix store for %s at %d "
@@ -1319,6 +1352,20 @@ class BlockAwarePrefixCache(CacheManager):
                                     layer_meta_states,
                                 )
                             )
+                            if _shadow_trace.enabled():
+                                _shadow_trace.record(
+                                    "store.block.checkpoint",
+                                    request_id=request_id,
+                                    block_id=block.block_id,
+                                    block_hash=block.block_hash,
+                                    boundary_tc=block_boundary_tc,
+                                    committed=checkpoint_committed,
+                                    has_checkpoint_now=(
+                                        self._has_split_gdn_checkpoint(
+                                            block.block_hash, layer_cache_types
+                                        )
+                                    ),
+                                )
                             if not checkpoint_committed:
                                 logger.warning(
                                     "Rejecting split-GDN placeholder block %s "
@@ -2694,6 +2741,8 @@ class BlockAwarePrefixCache(CacheManager):
 
         # Identify "problematic" layers: non-sliceable layer type with
         # placeholder state in the last matched block.
+        from .. import shadow_trace as _shadow_trace
+
         problematic_layers: list[int] = []
         for layer_idx in range(num_layers):
             cache_type = (
@@ -2708,6 +2757,12 @@ class BlockAwarePrefixCache(CacheManager):
                 if self._is_placeholder_state(all_block_data[last_idx][layer_idx]):
                     problematic_layers.append(layer_idx)
 
+        if _shadow_trace.enabled():
+            _shadow_trace.record(
+                "restore.walkback.scan",
+                blocks=len(all_block_data),
+                problematic_layers=problematic_layers,
+            )
         if not problematic_layers:
             return None  # Last block already has valid state for all layers
 
@@ -3207,6 +3262,32 @@ class BlockAwarePrefixCache(CacheManager):
             if not all_block_data:
                 return None
 
+            from .. import shadow_trace as _shadow_trace
+
+            if _shadow_trace.enabled():
+                _shadow_trace.record(
+                    "restore.matched",
+                    cache_id=id(self),
+                    model_name=self.paged_cache.model_name,
+                    ssd_manager_id=id(self.paged_ssd_cache),
+                    valid_blocks=len(all_block_data),
+                    valid_token_count=valid_token_count,
+                    requested_blocks=len(block_table.block_ids),
+                    block_hashes=[
+                        (
+                            self.paged_cache.allocated_blocks[bid].block_hash
+                            if bid in self.paged_cache.allocated_blocks
+                            else None
+                        )
+                        for bid in block_table.block_ids
+                    ],
+                    layer_cache_types=layer_cache_types,
+                    split_gdn_layout=self._gdn_split_layout_supported(
+                        layer_cache_types
+                    ),
+                    gdn_split_flag=self._gdn_ssd_split_enabled,
+                )
+
             # Split-GDN restore: select the newest endpoint whose KV prefix is
             # contiguous and whose recurrent sidecar matches the live cache
             # signature.  Only that one sidecar is materialized; historical
@@ -3369,6 +3450,12 @@ class BlockAwarePrefixCache(CacheManager):
                         break
 
                 if chosen_idx is None or chosen_payloads is None:
+                    if _shadow_trace.enabled():
+                        _shadow_trace.record(
+                            "restore.gdn.miss",
+                            valid_blocks=len(all_block_data),
+                            valid_token_count=valid_token_count,
+                        )
                     logger.info(
                         "Split GDN restore found no compatible recurrent checkpoint"
                     )
@@ -3412,6 +3499,13 @@ class BlockAwarePrefixCache(CacheManager):
                 # observable as a successful restore.
                 self._last_gdn_restore = chosen_diagnostic
                 self._gdn_checkpoint_loads += 1
+                if _shadow_trace.enabled():
+                    _shadow_trace.record(
+                        "restore.gdn.hit",
+                        chosen_idx=chosen_idx,
+                        valid_token_count=valid_token_count,
+                        diagnostic=chosen_diagnostic,
+                    )
             # Get number of layers from first block
             num_layers = len(all_block_data[0])
             if num_layers == 0:
