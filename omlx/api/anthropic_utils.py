@@ -974,6 +974,7 @@ def convert_internal_to_anthropic_response(
     thinking: str | None = None,
     cached_tokens: int = 0,
     request_uses_cache_control: bool = False,
+    shadow_fields: dict | None = None,
 ) -> MessagesResponse:
     """
     Convert internal output to Anthropic MessagesResponse.
@@ -1075,6 +1076,7 @@ def convert_internal_to_anthropic_response(
             output_tokens=completion_tokens,
             cache_creation_input_tokens=cache_creation,
             cache_read_input_tokens=cache_read,
+            **(shadow_fields or {}),
         ),
     )
 
@@ -1241,6 +1243,7 @@ def create_message_delta_event(
     input_tokens: int | None = None,
     cached_tokens: int = 0,
     request_uses_cache_control: bool = False,
+    shadow_fields: dict | None = None,
 ) -> str:
     """Create message_delta SSE event.
 
@@ -1260,6 +1263,9 @@ def create_message_delta_event(
         usage["cache_read_input_tokens"] = cache_read
     elif input_tokens is not None:
         usage["input_tokens"] = input_tokens
+
+    if shadow_fields:
+        usage.update(shadow_fields)
 
     return format_sse_event(
         "message_delta",

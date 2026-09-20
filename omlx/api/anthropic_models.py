@@ -242,6 +242,24 @@ class AnthropicUsage(BaseModel):
     output_tokens: int = 0
     cache_creation_input_tokens: int = 0
     cache_read_input_tokens: int = 0
+    # Progressive shadow prefill (EXP-003) usage telemetry, oMLX extension.
+    # Absent entirely (not zero) when shadow prefill is disabled or the
+    # scheduler does not support it -- see shadow_prefill.shadow_usage_fields.
+    shadow_enabled: bool | None = None
+    shadow_budget_pct: float | None = None
+    shadow_service_share: float | None = None
+    shadow_committed_tokens: int | None = None
+    shadow_longest_canonical_prefix_tokens: int | None = None
+    shadow_target_tokens: int | None = None
+    shadow_processed_tokens: int | None = None
+    shadow_canonical_debt_tokens: int | None = None
+    shadow_runnable_steps: int | None = None
+    shadow_scheduled_steps: int | None = None
+    shadow_yielded_steps: int | None = None
+    shadow_resumed_steps: int | None = None
+    shadow_publishes: int | None = None
+    shadow_chunks: int | None = None
+    shadow_service_s: float | None = None
 
 
 class MessagesResponse(BaseModel):

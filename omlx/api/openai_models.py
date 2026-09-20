@@ -443,6 +443,24 @@ class Usage(BaseUsage):
     generation_duration: Optional[float] = None
     prompt_tokens_per_second: Optional[float] = None
     generation_tokens_per_second: Optional[float] = None
+    # Progressive shadow prefill (EXP-003) usage telemetry, oMLX extension.
+    # Absent entirely (not zero) when shadow prefill is disabled or the
+    # scheduler does not support it -- see shadow_prefill.shadow_usage_fields.
+    shadow_enabled: Optional[bool] = None
+    shadow_budget_pct: Optional[float] = None
+    shadow_service_share: Optional[float] = None
+    shadow_committed_tokens: Optional[int] = None
+    shadow_longest_canonical_prefix_tokens: Optional[int] = None
+    shadow_target_tokens: Optional[int] = None
+    shadow_processed_tokens: Optional[int] = None
+    shadow_canonical_debt_tokens: Optional[int] = None
+    shadow_runnable_steps: Optional[int] = None
+    shadow_scheduled_steps: Optional[int] = None
+    shadow_yielded_steps: Optional[int] = None
+    shadow_resumed_steps: Optional[int] = None
+    shadow_publishes: Optional[int] = None
+    shadow_chunks: Optional[int] = None
+    shadow_service_s: Optional[float] = None
 
 
 class ChatCompletionResponse(BaseModel):
