@@ -329,6 +329,9 @@ class RequestOutput:
     benchmark_requested_steps: List[int] = field(default_factory=list)
     benchmark_boundary_enabled: bool = False
     benchmark_cache_block_size: int = 0
+    # Native (Lightning) MTP acceptance counters for this request, set only on
+    # the terminal output of an MTP-active sequence. None on every other path.
+    mtp_stats: Optional[Dict[str, Any]] = None
 
     @property
     def usage(self) -> Dict[str, int]:

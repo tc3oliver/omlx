@@ -443,6 +443,24 @@ class Usage(BaseUsage):
     generation_duration: Optional[float] = None
     prompt_tokens_per_second: Optional[float] = None
     generation_tokens_per_second: Optional[float] = None
+    # Native (Lightning) MTP speculative-decoding counters (oMLX extension).
+    # Present only when the request actually ran MTP; every field stays None
+    # otherwise so non-MTP responses serialize exactly as before under
+    # exclude_none=True. Times are milliseconds, summed over the request.
+    mtp_cycles: Optional[int] = None
+    mtp_accepted_tokens: Optional[int] = None
+    mtp_drafted_tokens: Optional[int] = None
+    mtp_accept_rate: Optional[float] = None
+    mtp_zero_cycles: Optional[int] = None
+    mtp_backbone_ms: Optional[float] = None
+    mtp_head_ms: Optional[float] = None
+    mtp_sample_ms: Optional[float] = None
+    mtp_cache_ops_ms: Optional[float] = None
+    mtp_depth_accepted: Optional[List[int]] = None
+    mtp_depth_drafted: Optional[List[int]] = None
+    # True when any verify cycle was shared across a multi-row batch, in which
+    # case mtp_backbone_ms is an equal share of one forward, not a measurement.
+    mtp_backbone_ms_is_equal_share: Optional[bool] = None
 
 
 class ChatCompletionResponse(BaseModel):

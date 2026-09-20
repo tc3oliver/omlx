@@ -211,6 +211,9 @@ class GenerationOutput:
     benchmark_requested_steps: List[int] = field(default_factory=list)
     benchmark_boundary_enabled: bool = False
     benchmark_cache_block_size: int = 0
+    # Native (Lightning) MTP acceptance counters, present only on the final
+    # output of a request that actually ran MTP. See ``mtp_stats_snapshot``.
+    mtp_stats: Optional[Dict[str, Any]] = None
 
 
 class BaseEngine(ABC):

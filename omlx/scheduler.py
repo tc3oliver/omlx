@@ -1315,6 +1315,22 @@ def _prompt_cache_needs_snapshots(prompt_cache: list[Any]) -> bool:
     return False
 
 
+def _pop_mtp_stats(uid: Any) -> Optional[dict]:
+    """Terminal native-MTP counters for ``uid``, or None.
+
+    The MTP patch publishes a snapshot when a sequence finishes; this pops
+    it so the per-request output can carry acceptance telemetry without the
+    caller scraping the ``MTP[...]`` log line. Never raises: the patch is
+    absent unless native MTP is active.
+    """
+    try:
+        from omlx.patches.mlx_lm_mtp.batch_generator import pop_mtp_stats
+
+        return pop_mtp_stats(uid)
+    except Exception:
+        return None
+
+
 def _batch_generator_all_tokens(request: Any) -> list[int]:
     """Seed tokens for mlx-lm's TokenBuffer before the kickoff token."""
     token_ids = getattr(request, "prompt_token_ids", None)
@@ -11628,6 +11644,7 @@ class Scheduler:
                 benchmark_cache_block_size=int(
                     getattr(request, "benchmark_cache_block_size", 0) or 0
                 ),
+                mtp_stats=_pop_mtp_stats(response.uid) if is_finished else None,
             )
 
             if not is_finished:

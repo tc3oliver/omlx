@@ -51,7 +51,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi import Request as FastAPIRequest
@@ -1917,6 +1917,47 @@ def _unsupported_mid_system_policy() -> str:
             getattr(settings.server, "preserve_mid_system_cache", True)
         )
     return "user_note_safe" if preserve_cache else "strict"
+
+
+def _mtp_usage_fields(output: Any) -> dict:
+    """Map a terminal MTP stats snapshot onto ``Usage`` keyword arguments.
+
+    Returns an empty dict when the request did not run native MTP, so the
+    usage object is unchanged on every non-MTP path.
+    """
+    stats = getattr(output, "mtp_stats", None)
+    if not isinstance(stats, dict) or not stats:
+        return {}
+    return {
+        "mtp_cycles": stats.get("cycles"),
+        "mtp_accepted_tokens": stats.get("accepts"),
+        "mtp_drafted_tokens": stats.get("drafted"),
+        "mtp_accept_rate": (
+            round(rate, 4) if (rate := stats.get("accept_rate")) is not None else None
+        ),
+        "mtp_zero_cycles": stats.get("zero_cycles"),
+        "mtp_backbone_ms": _round_ms(stats.get("backbone_ms")),
+        "mtp_head_ms": _round_ms(stats.get("mtp_head_ms")),
+        "mtp_sample_ms": _round_ms(stats.get("sample_ms")),
+        "mtp_cache_ops_ms": _round_ms(stats.get("cache_ops_ms")),
+        "mtp_depth_accepted": stats.get("depth_accepted"),
+        "mtp_depth_drafted": stats.get("depth_drafted"),
+        "mtp_backbone_ms_is_equal_share": stats.get("backbone_ms_is_equal_share"),
+    }
+
+
+def _round_ms(value: Any) -> Optional[float]:
+    return round(value, 2) if isinstance(value, (int, float)) else None
+
+
+def _anthropic_mtp_usage(output: Any) -> Optional[dict]:
+    """The same MTP fields, shaped for the Anthropic usage dict.
+
+    None-valued entries are dropped so the Anthropic usage object never
+    gains null keys, and None is returned when MTP did not run.
+    """
+    fields = {k: v for k, v in _mtp_usage_fields(output).items() if v is not None}
+    return fields or None
 
 
 def _format_generation_speed_for_log(
@@ -3883,6 +3924,7 @@ async def create_completion(
                         else None
                     ),
                     total_time=round(elapsed, 2),
+                    **_mtp_usage_fields(output),
                 ),
             ).model_dump_json(exclude_none=True)
 
@@ -4439,6 +4481,7 @@ async def create_chat_completion(
                         else None
                     ),
                     total_time=round(elapsed, 2),
+                    **_mtp_usage_fields(output),
                 ),
             ).model_dump_json(exclude_none=True)
 
@@ -5049,6 +5092,7 @@ async def stream_completion(
                         if metric_gen_duration > 0
                         else None
                     ),
+                    **_mtp_usage_fields(last_output),
                 ).model_dump(exclude_none=True),
             }
             yield f"data: {json.dumps(usage_data)}\n\n"
@@ -5884,6 +5928,7 @@ async def stream_chat_completion(
                         if metric_gen_duration > 0
                         else None
                     ),
+                    **_mtp_usage_fields(last_output),
                 ),
             )
             yield f"data: {usage_chunk.model_dump_json(exclude_none=True)}\n\n"
@@ -6301,6 +6346,7 @@ async def stream_anthropic_messages(
         input_tokens=actual_input_tokens,
         cached_tokens=actual_cached_tokens,
         request_uses_cache_control=uses_cache_control,
+        mtp=_anthropic_mtp_usage(last_output),
     )
 
     # Record metrics
@@ -6746,7 +6792,14 @@ async def create_anthropic_message(
                 request_uses_cache_control=request_has_cache_control(request),
             )
 
-            return response.model_dump_json()
+            mtp_usage = _anthropic_mtp_usage(output)
+            if mtp_usage is None:
+                return response.model_dump_json()
+            # Only an MTP request re-serializes, so the non-MTP body is
+            # byte-identical to what the model dumps directly.
+            payload = json.loads(response.model_dump_json())
+            payload.setdefault("usage", {}).update(mtp_usage)
+            return json.dumps(payload)
 
         return await _json_response_or_keepalive(
             http_request, _build_anthropic_message(), lease=lease

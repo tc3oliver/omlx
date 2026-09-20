@@ -1060,6 +1060,7 @@ class BatchedEngine(BaseEngine):
             tool_calls=output.tool_calls,
             cached_tokens=output.cached_tokens,
             first_token_at=output.first_token_at,
+            mtp_stats=getattr(output, "mtp_stats", None),
         )
 
     async def stream_generate(
@@ -1175,6 +1176,7 @@ class BatchedEngine(BaseEngine):
                     benchmark_cache_block_size=int(
                         getattr(output, "benchmark_cache_block_size", 0) or 0
                     ),
+                    mtp_stats=getattr(output, "mtp_stats", None),
                 )
         except GeneratorExit:
             # Client disconnected

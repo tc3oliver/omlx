@@ -161,6 +161,8 @@ class RequestOutputCollector:
             error=new.error or existing.error,
             error_code=new.error_code or existing.error_code,
             error_metadata=new.error_metadata or existing.error_metadata,
+            # Set only on a terminal output; keep it if either side carries it.
+            mtp_stats=new.mtp_stats or existing.mtp_stats,
         )
 
     def clear(self) -> None:

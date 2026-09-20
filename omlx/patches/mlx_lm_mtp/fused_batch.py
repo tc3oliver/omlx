@@ -176,7 +176,12 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         ).tolist()
     else:
         mx.eval(logits, hidden)
+    # One forward serves every row in the group, so the per-request figure is
+    # an equal share by construction. Mark the rows so the usage object can
+    # say so rather than implying a per-request measurement.
     verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
+    for _, _, _row_state in rows:
+        _row_state.stats.shared_verify_cycles += 1
     vector_rollback = isinstance(gdn, SpeculativeCacheTransaction) or (
         whole_batch
         and gdn is not None

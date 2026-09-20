@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from statistics import median
 from types import SimpleNamespace
@@ -641,6 +642,91 @@ class _MtpStats:
     mtp_head_ms: float = 0.0  # cumulative time inside MTP-head forwards
     sample_ms: float = 0.0  # cumulative time in sampling + acceptance check
     cache_ops_ms: float = 0.0  # cumulative time in trim / rollback restore
+    # Cycles that ran through the shared multi-row verify forward. Those
+    # cycles attribute backbone_ms as an equal share of one forward across
+    # the rows in the group, so a nonzero count means backbone_ms is a
+    # share, not a per-request measurement.
+    shared_verify_cycles: int = 0
+
+
+_MTP_STATS_KEYS = (
+    "cycles",
+    "accepts",
+    "rejects",
+    "init_emits",
+    "draft_emits",
+    "bonus_emits",
+    "verify_emits",
+    "zero_cycles",
+    "backbone_ms",
+    "mtp_head_ms",
+    "sample_ms",
+    "cache_ops_ms",
+)
+
+
+def mtp_stats_snapshot(stats: "_MtpStats") -> Dict[str, Any]:
+    """Plain-dict view of one sequence's MTP counters.
+
+    Mirrors the fields of the ``MTP[...]`` log line so a harness can read
+    per-request acceptance without scraping logs. ``drafted`` is the same
+    denominator ``_log_mtp_stats`` uses for its accept rate.
+    """
+    snapshot: Dict[str, Any] = {key: getattr(stats, key) for key in _MTP_STATS_KEYS}
+    drafted = sum(stats.depth_drafted) or stats.cycles
+    snapshot["drafted"] = drafted
+    snapshot["accept_rate"] = (stats.accepts / drafted) if drafted else 0.0
+    snapshot["depth_drafted"] = list(stats.depth_drafted)
+    snapshot["depth_accepted"] = list(stats.depth_accepted)
+    snapshot["backbone_ms_is_equal_share"] = stats.shared_verify_cycles > 0
+    return snapshot
+
+
+# Terminal snapshots keyed by generation uid, published at sequence finish and
+# popped by the scheduler when it builds that request's output. Bounded so an
+# aborted sequence whose uid is never read cannot grow the map without limit.
+_MTP_FINAL_STATS: "OrderedDict[Any, Dict[str, Any]]" = OrderedDict()
+_MTP_FINAL_STATS_MAX = 256
+
+
+def _publish_mtp_stats(uid: Any, stats: "_MtpStats") -> None:
+    try:
+        _MTP_FINAL_STATS[uid] = mtp_stats_snapshot(stats)
+        _MTP_FINAL_STATS.move_to_end(uid)
+        while len(_MTP_FINAL_STATS) > _MTP_FINAL_STATS_MAX:
+            _MTP_FINAL_STATS.popitem(last=False)
+    except Exception:  # pragma: no cover - telemetry must never break decode
+        pass
+
+
+def pop_mtp_stats(uid: Any) -> Optional[Dict[str, Any]]:
+    """Remove and return the terminal MTP snapshot for ``uid``, if any."""
+    return _MTP_FINAL_STATS.pop(uid, None)
+
+
+def parse_fixed_mtp_depth(raw: Optional[str]) -> Optional[int]:
+    """Parse ``OMLX_MTP_FIXED_DEPTH`` into a pinned draft depth.
+
+    Returns None when unset, empty or not an integer. A valid integer is
+    clamped into 1..MAX_LIGHTNING_MTP_DRAFT_TOKENS so a typo cannot ask for
+    a depth the verify path cannot build.
+    """
+    from omlx.model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
+
+    if raw is None:
+        return None
+    raw = raw.strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return max(1, min(value, MAX_LIGHTNING_MTP_DRAFT_TOKENS))
+
+
+def _fixed_mtp_depth() -> Optional[int]:
+    return parse_fixed_mtp_depth(os.environ.get("OMLX_MTP_FIXED_DEPTH"))
 
 
 @dataclass
@@ -1196,6 +1282,12 @@ def _prepare_mtp_batch_state_for_next(gen_batch: Any) -> Optional[_MtpBatchState
 def _batch_policy_for_next(gen_batch: Any):
     from .batch_policy import BatchPolicy
 
+    if _fixed_mtp_depth() is not None:
+        # OMLX_MTP_FIXED_DEPTH also pins the multi-row path: with no policy
+        # the batched cycle leaves each row's depth alone and never
+        # interleaves a standard-decode calibration step.
+        gen_batch._omlx_mtp_batch_policy = None
+        return None
     policy = getattr(gen_batch, "_omlx_mtp_batch_policy", None)
     if policy is None or policy.uids != tuple(gen_batch.uids):
         chain, depth, _ = _resolve_mtp_chain_depth(gen_batch.model)
@@ -2575,7 +2667,14 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
         state.chain = True
         state.depth = depth
         state.head_clone = head_clone
-        if depth > 1:
+        fixed_depth = _fixed_mtp_depth()
+        if fixed_depth is not None:
+            # OMLX_MTP_FIXED_DEPTH pins the draft chain for controlled
+            # experiments: no adaptive controller, so every cycle drafts
+            # exactly this many tokens. Depth without a controller is an
+            # already-exercised path (the multi-row policy runs it that way).
+            state.depth = depth = min(fixed_depth, depth)
+        elif depth > 1:
             factory = getattr(
                 _dspark_host(gen_batch.model), "make_mtp_depth_controller", None
             )
@@ -3064,6 +3163,7 @@ def _log_mtp_stats(uid: Any, stats: "_MtpStats", finish_reason: str) -> None:
         stats.sample_ms,
         stats.cache_ops_ms,
     )
+    _publish_mtp_stats(uid, stats)
 
 
 def _bump_emit_stat(state: _MtpState, source: str) -> None:

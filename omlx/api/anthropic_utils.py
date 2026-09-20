@@ -1241,6 +1241,7 @@ def create_message_delta_event(
     input_tokens: int | None = None,
     cached_tokens: int = 0,
     request_uses_cache_control: bool = False,
+    mtp: dict | None = None,
 ) -> str:
     """Create message_delta SSE event.
 
@@ -1251,7 +1252,12 @@ def create_message_delta_event(
     when the client opted in via a ``cache_control`` breakpoint, even if
     the engine's automatic prefix cache happened to hit.
     """
-    usage: dict[str, int] = {"output_tokens": output_tokens}
+    usage: dict[str, Any] = {"output_tokens": output_tokens}
+
+    # oMLX extension: native MTP acceptance counters, added only when the
+    # request actually ran MTP so the standard usage shape is unchanged.
+    if mtp:
+        usage.update(mtp)
 
     if request_uses_cache_control and input_tokens is not None:
         cache_read = max(0, min(cached_tokens, input_tokens))
