@@ -8795,6 +8795,8 @@ class Scheduler:
         return result
 
     def _prepare_prefix_cache_for_request(self, request: Request) -> None:
+        from . import shadow_trace as _st
+
         if request.request_id in self._prefix_cache_prepared:
             return
 
@@ -8811,8 +8813,6 @@ class Scheduler:
                 request._prepared_prefix_cache_ids = seen
             if id(self.block_aware_cache) not in seen:
                 seen.append(id(self.block_aware_cache))
-            from . import shadow_trace as _st
-
             if _st.enabled():
                 _st.record(
                     "request.prepared",
@@ -8848,8 +8848,6 @@ class Scheduler:
                     extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
                 )
             fetch_ms = (time.perf_counter() - fetch_started) * 1000.0
-            from . import shadow_trace as _st
-
             if _st.enabled():
                 _st.record(
                     "foreground.fetch",
@@ -8923,6 +8921,19 @@ class Scheduler:
                             block_table
                         )
                 reconstruct_ms = (time.perf_counter() - reconstruct_started) * 1000.0
+                if _st.enabled():
+                    _st.record(
+                        "foreground.reconstruct",
+                        request_id=request.request_id,
+                        tokens_before=original_tokens,
+                        tokens_after=block_table.num_tokens,
+                        blocks_after=len(block_table.block_ids or []),
+                        reconstructed=reconstructed is not None,
+                        layers=len(reconstructed) if reconstructed else 0,
+                        minimum_prefix=minimum_prefix,
+                        bypass_hot_cache=bypass_hot_cache,
+                        reconstruct_ms=round(reconstruct_ms, 3),
+                    )
                 if block_table.num_tokens < minimum_prefix:
                     reconstructed = None
                 if reconstructed:
@@ -9069,6 +9080,17 @@ class Scheduler:
 
         # SpecPrefill: score remaining tokens with draft model if applicable.
         # Must run AFTER prefix cache check (scoring applies only to uncached suffix).
+        if _st.enabled():
+            _st.record(
+                "foreground.attach",
+                request_id=request.request_id,
+                cached_tokens=getattr(request, "cached_tokens", None),
+                remaining=len(getattr(request, "remaining_tokens", None) or []),
+                has_prompt_cache=getattr(request, "prompt_cache", None) is not None,
+                shared_prefix_blocks=getattr(request, "shared_prefix_blocks", None),
+                specprefill=getattr(request, "specprefill_indices", None) is not None,
+            )
+
         self._try_specprefill_scoring(request)
         self._prefix_cache_prepared.add(request.request_id)
 
@@ -13334,7 +13356,27 @@ class Scheduler:
             "a boundary snapshot" if override is not None else "the live cache",
         )
         if override is not None:
-            tokens, extracted, model_cache_config, snapshots = override
+            # Take only the boundary-aligned token range and the snapshot
+            # provider from the override. The payload it carries is the
+            # boundary snapshot, which holds the non-sliceable layers alone —
+            # 48 of this model's 64 — and storing that as `cache_data` stamps
+            # the block `num_layers: 48`. A later restore compares that with
+            # the model's 64 and rejects the whole chain as cross-model
+            # contamination, which is how a correctly published prefix became
+            # unreadable by the serving path. The live cache sits exactly on
+            # this boundary, asserted above, so it is the same state at full
+            # width — and it is what the completion path stores.
+            tokens, _snapshot_payload, _snapshot_config, snapshots = override
+            try:
+                with mx.stream(self._stream):
+                    extracted, model_cache_config = self._extract_cache_states(
+                        state.cache
+                    )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Shadow: could not extract state to publish: %s", e)
+                return
+            if not extracted:
+                return
         elif self._detect_boundary_snapshot_need():
             # Non-sliceable state with no snapshot to store it from. Publishing
             # the live cache here would write placeholders for every block but

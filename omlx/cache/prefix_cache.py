@@ -3050,6 +3050,15 @@ class BlockAwarePrefixCache(CacheManager):
                         f"Block {block_id} not found, using {valid_block_count} "
                         f"valid blocks ({valid_token_count} tokens)"
                     )
+                    from .. import shadow_trace as _shadow_trace
+
+                    if _shadow_trace.enabled():
+                        _shadow_trace.record(
+                            "restore.block.not_allocated",
+                            block_id=block_id,
+                            valid_so_far=valid_block_count,
+                            allocated_count=len(self.paged_cache.allocated_blocks),
+                        )
                     break  # Stop at first missing block, use valid prefix
 
                 # Load block data from paged SSD
@@ -3073,6 +3082,21 @@ class BlockAwarePrefixCache(CacheManager):
                         )
                     )
                 if block_data is None:
+                    from .. import shadow_trace as _shadow_trace
+
+                    if _shadow_trace.enabled():
+                        _shadow_trace.record(
+                            "restore.block.load_failed",
+                            block_id=block_id,
+                            block_hash=block.block_hash,
+                            valid_so_far=valid_block_count,
+                            has_metadata=block_metadata is not None,
+                            in_hot=bool(
+                                getattr(self.paged_ssd_cache, "has_block", lambda *_: None)(
+                                    block.block_hash
+                                )
+                            ),
+                        )
                     logger.debug(
                         f"Failed to load block {block_id} from tiered cache, "
                         f"using {valid_block_count} valid blocks"
