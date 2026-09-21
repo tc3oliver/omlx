@@ -75,6 +75,7 @@ from .request import Request, RequestOutput, RequestStatus, SamplingParams
 from .shadow_prefill import (
     MAX_CONSECUTIVE_YIELDS,
     PublishMode,
+    DEFAULT_BUDGET_WINDOW_S,
     ShadowBudget,
     ShadowCounters,
     ShadowJob,
@@ -1671,6 +1672,10 @@ class SchedulerConfig:
     # separately, because "got none" and "got some and it was not enough" are
     # different outcomes.
     shadow_prefill_budget_pct: float = 0.0
+    # The window that ceiling is granted in. The allowance replenishes every
+    # window, so a chunk that overran it is late by at most one window rather
+    # than locked out for the rest of the session.
+    shadow_prefill_budget_window_s: float = DEFAULT_BUDGET_WINDOW_S
     # "progressive" publishes at every safe boundary; "terminal" publishes only
     # when the whole target completes.
     shadow_prefill_publish_mode: str = "progressive"
@@ -2114,9 +2119,22 @@ class Scheduler:
             else PublishMode.PROGRESSIVE
         )
         self._shadow_budget = ShadowBudget(
-            pct=float(getattr(self.config, "shadow_prefill_budget_pct", 0.0) or 0.0)
+            pct=float(getattr(self.config, "shadow_prefill_budget_pct", 0.0) or 0.0),
+            window_s=float(
+                getattr(
+                    self.config,
+                    "shadow_prefill_budget_window_s",
+                    DEFAULT_BUDGET_WINDOW_S,
+                )
+                or DEFAULT_BUDGET_WINDOW_S
+            ),
         )
         self._shadow_counters = ShadowCounters()
+        # Wall time a live recovery job was offered, i.e. the engine was idle
+        # at both ends of a step interval. The denominator for the share that
+        # says whether the budget or the workload is the limit.
+        self._shadow_idle_wall_s = 0.0
+        self._shadow_last_step_s: float | None = None
         # Steps in a row with nothing to do. A shadow chunk holds the
         # interpreter lock for its whole duration, so starting one on the first
         # idle step leaves no window in which an arriving request can announce
@@ -2209,6 +2227,9 @@ class Scheduler:
         # blocking the scheduler step that continues existing decode/prefill.
         self._cache_freshness_waits: dict[str, _CacheFreshnessWait] = {}
         self._prefix_cache_prepared: set[str] = set()
+        # The last foreground prefill route, recorded at admission beside the
+        # preparation above, which is where the numbers it reports are set.
+        self._foreground_route: dict = {}
 
         # Mapping between our request IDs and BatchGenerator UIDs
         self.request_id_to_uid: dict[str, int] = {}
@@ -9092,6 +9113,7 @@ class Scheduler:
             )
 
         self._try_specprefill_scoring(request)
+        self._note_foreground_route(request)
         self._prefix_cache_prepared.add(request.request_id)
 
     def add_request(self, request: Request) -> None:
@@ -10219,17 +10241,31 @@ class Scheduler:
         Metal clears and enforcer reclaims are in this predicate for the same
         reason.
 
-        This is deliberately narrow: it reports work only while a job is live,
-        has not reached its target, and the budget still allows service. A
-        finished or budget-exhausted job must not hold the loop awake, or an
-        idle server spins forever.
+        This is deliberately narrow: it reports work only while a job is live
+        and has not reached its target. A finished, cancelled or dropped job
+        must not hold the loop awake, or an idle server spins forever.
+
+        The current window's allowance is deliberately *not* part of the
+        predicate. The budget replenishes, so a job that is out of allowance
+        right now is waiting rather than finished, and reporting no work would
+        park the loop until some unrelated request happened to wake it — which
+        on an idle server is never. A step that finds no allowance returns
+        ``has_work=False``, and the loop's own idle wait (``step_interval``,
+        50 ms, interruptible by an arriving request) is what paces the poll.
+
+        A budget of zero percent is different in kind: it grants no service in
+        any window, so its job is not waiting, it is never going to run. That
+        one is excluded, or an idle server polls forever on a job it may not
+        serve.
         """
         if not self._shadow_enabled():
+            return False
+        if self._shadow_budget.pct <= 0:
             return False
         job = self._shadow_job
         if job is None or job.cancelled or job.done:
             return False
-        return self._shadow_budget.allows()
+        return True
 
     def has_pending_route_preflight_cleanup(self) -> bool:
         """Return whether finished-request memory is still being reclaimed.
@@ -12928,11 +12964,20 @@ class Scheduler:
         """
         job = self._shadow_job
         stats = self._shadow_counters.as_dict()
+        stats.update(self._shadow_budget.as_dict())
+        idle_wall = self._shadow_idle_wall_s
+        stats["idle_wall_s"] = round(idle_wall, 6)
+        # Of the time the job was actually allowed to run in, how much it used.
+        # A low wall share with a high idle share means the budget is the
+        # limit; a low idle share means the session never went idle enough.
+        stats["idle_service_share"] = (
+            round(self._shadow_counters.service_s / idle_wall, 6)
+            if idle_wall > 0
+            else None
+        )
         stats.update(
             {
                 "enabled": self._shadow_enabled(),
-                "budget_pct": self._shadow_budget.pct,
-                "service_share": round(self._shadow_budget.share(), 6),
                 "committed_tokens": job.committed_tokens if job else 0,
                 # The experiment's primary state metric, named as such rather
                 # than left to be inferred from committed_tokens.
@@ -12947,6 +12992,72 @@ class Scheduler:
             }
         )
         return stats
+
+    def _note_foreground_route(self, request: Any) -> None:
+        """Record which prefill route this request took, and on what numbers.
+
+        Read after ``_try_specprefill_scoring``, which is the admission: by
+        this point ``specprefill_indices`` is set if and only if the sparse
+        route was accepted, and ``cached_tokens``/``remaining_tokens`` are the
+        post-restore figures the admission actually compared. Recording it
+        here is the difference between measuring the route and inferring it
+        from a latency, which is the same mistake as reading a cache hit off a
+        stopwatch.
+
+        The threshold is the one in force for this request — the per-request
+        override where there is one, otherwise the build default — so the
+        analysis does not have to assume which of the two applied.
+
+        The recovery job's own synthetic request goes through the same
+        preparation and is excluded here. It is background work, not a route
+        the foreground took, and recording it would overwrite the route of the
+        turn that created it with a dense re-read of that same turn — which
+        reads exactly like the recovery having already succeeded.
+        """
+        if getattr(request, "is_shadow", False):
+            return
+        try:
+            from .patches.specprefill import DEFAULT_THRESHOLD
+        except Exception:  # noqa: BLE001 - instrumentation must never fail a request
+            DEFAULT_THRESHOLD = None
+        try:
+            remaining = getattr(request, "remaining_tokens", None)
+            tail = len(remaining) if remaining is not None else None
+            sparse = getattr(request, "specprefill_indices", None) is not None
+            enabled = bool(getattr(request, "_specprefill_enabled", False))
+            threshold = getattr(request, "_specprefill_threshold", None)
+            if threshold is None and enabled:
+                threshold = DEFAULT_THRESHOLD
+            if sparse:
+                route = "specprefill"
+            elif tail is not None and tail <= 1:
+                # The prefill path holds the last token back for the
+                # generation kickoff, so a prompt served entirely from cache
+                # arrives here with one token left, not zero.
+                route = "cache_hit"
+            else:
+                route = "dense"
+            self._foreground_route = {
+                "foreground_route": route,
+                "foreground_route_tail_tokens": tail,
+                "foreground_route_cached_tokens": getattr(
+                    request, "cached_tokens", None
+                ),
+                "foreground_route_threshold_tokens": threshold,
+                "foreground_route_specprefill_enabled": enabled,
+            }
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not record the foreground route", exc_info=True)
+
+    def foreground_route_stats(self) -> dict | None:
+        """The last recorded foreground route, or None if none was recorded.
+
+        Scheduler-scoped rather than request-scoped: the experiment this
+        serves issues one request at a time, and carrying the value out
+        through ``RequestOutput`` would touch every usage assembly site in the
+        server for a field only the experiment reads.
+        """
+        return dict(self._foreground_route) if self._foreground_route else None
 
     def note_shadow_candidate(self, request: Any) -> None:
         """Offer a finished request's prompt to the shadow.
@@ -13584,7 +13695,21 @@ class Scheduler:
         )
 
     def _shadow_note_step(self, did_foreground_work: bool) -> None:
-        """Track idle steps and yield the shadow the moment work appears."""
+        """Track idle steps and yield the shadow the moment work appears.
+
+        Also measures the idle wall time a live job was offered. A budget
+        expressed as a share of *wall* time cannot distinguish "the recovery
+        job declined to run" from "the engine was never idle for it to run
+        in", and those are the two halves of the question this experiment
+        exists to answer. The denominator is accumulated here, at the only
+        place that knows which steps were idle.
+        """
+        now = time.perf_counter()
+        was_idle = self._consecutive_idle_steps > 0
+        last = self._shadow_last_step_s
+        self._shadow_last_step_s = now
+        if was_idle and last is not None and self._shadow_job is not None:
+            self._shadow_idle_wall_s += max(0.0, now - last)
         if (
             did_foreground_work
             or self._shadow_foreground_busy()

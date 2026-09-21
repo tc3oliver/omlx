@@ -70,38 +70,130 @@ def safe_publish_boundary(*, tokens_committed: int, block_size: int) -> int:
     return (tokens_committed // block_size) * block_size
 
 
+# The scheduling window a recovery allowance is granted in. The budget has to
+# replenish, because the first implementation measured the share over the job's
+# whole life: one chunk that overran the allowance early put the share above
+# the cap for as long as the denominator took to grow back, and at 5% on an
+# 80K session that was the rest of the run. A job that overshoots once must be
+# late, not finished.
+DEFAULT_BUDGET_WINDOW_S = 30.0
+
+
 @dataclass
 class ShadowBudget:
-    """A bounded share of wall time, measured rather than assumed.
+    """A replenishing bounded share of wall time, measured rather than assumed.
 
-    The budget is a ceiling on service the shadow may *receive*, not a promise
-    that it will receive it. Both numbers are reported, because "the shadow got
-    no service" and "the shadow got service and it was not enough" are
-    different results and the experiment has to tell them apart.
+    The budget is a ceiling on service the recovery job may *receive*, not a
+    promise that it will receive it. Both the nominal cap and the measured
+    share are reported, because "the job got no service" and "the job got
+    service and it was not enough" are different results and the experiment
+    has to tell them apart.
+
+    Service is granted per tumbling window of ``window_s``:
+
+    - each window opens with an allowance of ``pct/100 * window_s`` seconds;
+    - unused allowance is discarded at the roll, so the job cannot bank credit
+      and spend it as one long slice in front of the foreground;
+    - a chunk that overruns the allowance is charged to the next window, which
+      is what makes the cap hold across windows rather than only inside one;
+    - that carried overshoot is capped at a single allowance, so one overrun
+      can cost at most one window of service and never a permanent lockout.
+
+    The chunk grain is the reason the last two rules are not symmetric. A
+    chunk cannot be interrupted once it is handed to the model, so when the
+    allowance is smaller than one chunk every chunk overshoots by
+    construction. The cap then bounds the lockout instead of the share, and
+    the share that actually resulted is reported rather than assumed.
     """
 
     pct: float = DEFAULT_BUDGET_PCT
+    window_s: float = DEFAULT_BUDGET_WINDOW_S
+    # Lifetime, for reporting: this is the measured recovery compute share.
     service_s: float = 0.0
     wall_start_s: float = field(default_factory=time.perf_counter)
+    # Current window.
+    window_start_s: float = field(default_factory=time.perf_counter)
+    window_service_s: float = 0.0
+    windows: int = 1
+    locked_out_windows: int = 0
+    overshoot_s: float = 0.0
+
+    @property
+    def allowance_s(self) -> float:
+        """Seconds of service granted at the start of each window."""
+        if self.pct <= 0 or self.window_s <= 0:
+            return 0.0
+        return (self.pct / 100.0) * self.window_s
 
     def elapsed_s(self, now: float | None = None) -> float:
         return max(0.0, (now if now is not None else time.perf_counter()) - self.wall_start_s)
 
     def share(self, now: float | None = None) -> float:
+        """Measured lifetime share of wall time spent on recovery work."""
         elapsed = self.elapsed_s(now)
         return (self.service_s / elapsed) if elapsed > 0 else 0.0
+
+    def roll(self, now: float | None = None) -> None:
+        """Advance to the current window, carrying at most one allowance of debt."""
+        if self.window_s <= 0:
+            return
+        now = now if now is not None else time.perf_counter()
+        elapsed = now - self.window_start_s
+        if elapsed < self.window_s:
+            return
+        skipped = int(elapsed // self.window_s)
+        allowance = self.allowance_s
+        carried = min(max(0.0, self.window_service_s - allowance), allowance)
+        if carried > 0:
+            self.locked_out_windows += 1
+        if skipped > 1:
+            # Windows the job did not run in discharge the debt: it has already
+            # been late for them.
+            carried = 0.0
+        self.window_service_s = carried
+        self.window_start_s += skipped * self.window_s
+        self.windows += skipped
 
     def allows(self, now: float | None = None) -> bool:
         if self.pct <= 0:
             return False
-        return self.share(now) < (self.pct / 100.0)
+        if self.window_s <= 0:
+            # Degenerate configuration: no window, so no replenishment. Fall
+            # back to the lifetime share rather than granting unbounded service.
+            return self.share(now) < (self.pct / 100.0)
+        self.roll(now)
+        return self.window_service_s < self.allowance_s
 
     def note_service(self, seconds: float) -> None:
-        self.service_s += max(0.0, seconds)
+        seconds = max(0.0, seconds)
+        self.service_s += seconds
+        before = self.window_service_s
+        self.window_service_s += seconds
+        allowance = self.allowance_s
+        if self.window_service_s > allowance:
+            self.overshoot_s += self.window_service_s - max(before, allowance)
 
     def reset(self, now: float | None = None) -> None:
+        now = now if now is not None else time.perf_counter()
         self.service_s = 0.0
-        self.wall_start_s = now if now is not None else time.perf_counter()
+        self.wall_start_s = now
+        self.window_start_s = now
+        self.window_service_s = 0.0
+        self.windows = 1
+        self.locked_out_windows = 0
+        self.overshoot_s = 0.0
+
+    def as_dict(self, now: float | None = None) -> dict:
+        return {
+            "budget_pct": self.pct,
+            "budget_window_s": self.window_s,
+            "budget_allowance_s": round(self.allowance_s, 6),
+            "service_share": round(self.share(now), 6),
+            "window_service_s": round(self.window_service_s, 6),
+            "budget_windows": self.windows,
+            "budget_locked_out_windows": self.locked_out_windows,
+            "budget_overshoot_s": round(self.overshoot_s, 6),
+        }
 
 
 @dataclass
@@ -307,14 +399,23 @@ def shadow_usage_fields(scheduler: object) -> dict | None:
     """``shadow_``-prefixed usage telemetry from a scheduler, or ``None``.
 
     Returns ``None`` (rather than a dict of zeros) whenever the scheduler has
-    no ``shadow_stats`` method or reports the feature disabled, so a build or
-    configuration without shadow prefill is distinguishable on the wire from
-    one that ran it and received no service.
+    no ``shadow_stats`` method at all, so a build without shadow prefill is
+    distinguishable on the wire from one that has it and was configured off:
+    the second reports ``shadow_enabled: False`` and nothing else.
+
+    The foreground route rides along here rather than through its own usage
+    path, because it is wanted in exactly the same four places and in every
+    arm, recovery or not.
     """
     stats_fn = getattr(scheduler, "shadow_stats", None)
     if not callable(stats_fn):
         return None
+    route_fn = getattr(scheduler, "foreground_route_stats", None)
+    route = route_fn() if callable(route_fn) else None
     stats = stats_fn()
     if not stats.get("enabled"):
-        return None
-    return {f"shadow_{key}": value for key, value in stats.items()}
+        # The route is a property of the foreground, so it is reported in
+        # every arm — including the two that run no recovery at all, which are
+        # the controls the route series has to be compared against.
+        return {"shadow_enabled": False, **(route or {})}
+    return {f"shadow_{key}": value for key, value in stats.items()} | (route or {})

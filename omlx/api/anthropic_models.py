@@ -260,6 +260,19 @@ class AnthropicUsage(BaseModel):
     shadow_publishes: int | None = None
     shadow_chunks: int | None = None
     shadow_service_s: float | None = None
+    shadow_budget_window_s: float | None = None
+    shadow_budget_allowance_s: float | None = None
+    shadow_window_service_s: float | None = None
+    shadow_budget_windows: int | None = None
+    shadow_budget_locked_out_windows: int | None = None
+    shadow_budget_overshoot_s: float | None = None
+    shadow_idle_wall_s: float | None = None
+    shadow_idle_service_share: float | None = None
+    foreground_route: str | None = None
+    foreground_route_tail_tokens: int | None = None
+    foreground_route_cached_tokens: int | None = None
+    foreground_route_threshold_tokens: int | None = None
+    foreground_route_specprefill_enabled: bool | None = None
 
 
 class MessagesResponse(BaseModel):

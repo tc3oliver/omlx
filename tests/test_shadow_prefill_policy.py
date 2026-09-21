@@ -55,26 +55,189 @@ class TestDebt:
 
 
 class TestBudget:
+    """The lifetime side of the budget: what it reports, not what it permits.
+
+    Permission is per window and is pinned in ``TestReplenishingBudget``.
+    What lives here is the measured lifetime share, which is the number the
+    experiment reads back as the recovery compute share actually received.
+    """
+
     def test_a_zero_budget_never_allows_service(self):
-        budget = ShadowBudget(pct=0.0, wall_start_s=0.0)
+        budget = ShadowBudget(pct=0.0, wall_start_s=0.0, window_start_s=0.0)
         assert not budget.allows(now=100.0)
 
-    def test_service_below_the_share_is_allowed(self):
-        budget = ShadowBudget(pct=10.0, wall_start_s=0.0)
+    def test_the_lifetime_share_is_service_over_wall_time(self):
+        budget = ShadowBudget(pct=10.0, wall_start_s=0.0, window_start_s=0.0)
         budget.note_service(5.0)
-        assert budget.allows(now=100.0)      # 5% of 100 s, under 10%
         assert budget.share(now=100.0) == pytest.approx(0.05)
 
-    def test_service_at_the_share_stops_allowing(self):
-        budget = ShadowBudget(pct=10.0, wall_start_s=0.0)
-        budget.note_service(10.0)
-        assert not budget.allows(now=100.0)
+    def test_the_share_is_zero_before_any_time_has_passed(self):
+        """A ratio against a zero denominator is not a measurement."""
+        budget = ShadowBudget(pct=10.0, wall_start_s=0.0, window_start_s=0.0)
+        assert budget.share(now=0.0) == 0.0
 
     def test_negative_service_cannot_buy_back_budget(self):
-        budget = ShadowBudget(pct=10.0, wall_start_s=0.0)
+        budget = ShadowBudget(pct=10.0, wall_start_s=0.0, window_start_s=0.0)
         budget.note_service(10.0)
         budget.note_service(-5.0)
         assert budget.service_s == 10.0
+
+
+class TestReplenishingBudget:
+    """The windowed budget: an allowance that comes back, and a debt that clears.
+
+    The lifetime cumulative-share budget this replaced had one failure mode.
+    One chunk that overran the allowance early held the measured share above
+    the cap until the denominator grew back, and on a long session that is the
+    rest of the run: the job overshot once and was finished rather than late.
+    Each test here pins a property that failure violated, and each one drives
+    the clock with an explicit ``now`` so nothing reads ``perf_counter``.
+    """
+
+    def _budget(self, pct=10.0, window_s=10.0):
+        """A budget whose two clocks both start at zero.
+
+        ``wall_start_s`` and ``window_start_s`` have independent default
+        factories, so a budget that sets only one of them takes the other from
+        ``perf_counter`` and can never be driven by an explicit ``now``. The
+        defaults give a 1 s allowance in a 10 s window.
+        """
+        return ShadowBudget(
+            pct=pct, window_s=window_s, wall_start_s=0.0, window_start_s=0.0
+        )
+
+    def test_a_spent_allowance_comes_back_in_the_next_window(self):
+        """A fully consumed window refuses service, and the roll restores it."""
+        budget = self._budget()
+        assert budget.allowance_s == pytest.approx(1.0)
+        assert budget.allows(now=0.0)
+        budget.note_service(1.0)
+        assert not budget.allows(now=0.0)
+        assert not budget.allows(now=9.9)
+        assert budget.allows(now=10.0)
+
+    def test_unused_windows_do_not_bank_credit(self):
+        """Five idle windows buy one allowance, not five.
+
+        Banked credit is what turns a bounded share into one long slice taken
+        in front of the foreground, so the roll discards whatever a window did
+        not use rather than carrying it forward.
+        """
+        budget = self._budget()
+        taken = 0.0
+        while budget.allows(now=50.0):      # five whole windows of idleness
+            budget.note_service(0.25)
+            taken += 0.25
+        assert taken == pytest.approx(1.0)
+        assert budget.windows == 6
+
+    def test_an_overshoot_locks_the_job_out_for_exactly_one_window(self):
+        """A chunk six times the allowance costs one window of service, not six.
+
+        The carried debt is capped at a single allowance, so the window after
+        the overrun opens already spent and the window after *that* opens
+        clean. The bound is asserted as a specific window, not as "eventually".
+        """
+        budget = self._budget()
+        assert budget.allows(now=0.0)
+        budget.note_service(6.0)            # one indivisible chunk, 6x allowance
+        assert not budget.allows(now=5.0)   # the rest of the window it overran
+        assert not budget.allows(now=10.0)  # the next window, paying the debt
+        assert budget.allows(now=20.0)      # and no later than the one after
+        assert budget.locked_out_windows == 1
+        assert budget.overshoot_s == pytest.approx(5.0)
+
+    def test_a_zero_budget_allows_nothing_in_any_window(self):
+        """``pct=0`` is off, not "off until enough wall time has accumulated"."""
+        budget = self._budget(pct=0.0)
+        assert budget.allowance_s == 0.0
+        for now in (0.0, 5.0, 10.0, 100.0, 3600.0, 86400.0):
+            assert not budget.allows(now=now)
+        assert budget.share(now=86400.0) == 0.0
+
+    def test_repeated_overshoot_never_starves_the_job_permanently(self):
+        """Chunks that each overrun 6x still earn service across 200 windows.
+
+        The debt cap is the whole of why this holds: an uncapped carry would
+        have the job paying off its first window for the rest of the run,
+        which is the behaviour the lifetime budget actually had.
+        """
+        budget = self._budget()
+        windows = 200
+        grants = 0
+        for tick in range(windows * 10):    # probe once a second
+            if budget.allows(now=float(tick)):
+                budget.note_service(6.0)
+                grants += 1
+        # A grant costs its own window and the next, so the floor is one grant
+        # per two windows. Assert well inside that rather than at the edge.
+        assert grants >= 50
+
+    def test_lifetime_share_stays_within_the_stated_bound(self):
+        """Measured share is bounded by the nominal pct plus one chunk a window.
+
+        A chunk cannot be interrupted once it is handed to the model, so the
+        last chunk a window admits may start with the allowance all but spent
+        and still run to completion. A window therefore grants at most
+        ``allowance + chunk`` seconds, and over ``W`` windows of ``window_s``
+        each the lifetime share is bounded by ``(allowance + chunk) /
+        window_s``, which is ``pct/100 + chunk/window_s``. With a 1 s
+        allowance in a 10 s window and a 0.4 s chunk that is 0.10 + 0.04 =
+        0.14. The bound is derived from the documented semantics, not read off
+        what this implementation happens to produce.
+        """
+        budget = self._budget()
+        chunk_s = 0.4
+        windows = 100
+        for tick in range(windows * 100):   # probe ten times a second
+            if budget.allows(now=tick / 10.0):
+                budget.note_service(chunk_s)
+        end = float(windows) * budget.window_s
+        bound = budget.pct / 100.0 + chunk_s / budget.window_s
+        assert budget.share(now=end) <= bound
+        # And it is a budget that actually fired, not one that granted nothing.
+        assert budget.share(now=end) > 0.5 * (budget.pct / 100.0)
+
+    def test_idle_windows_discharge_the_carried_debt(self):
+        """Skipping more than one window clears the overshoot.
+
+        The carry exists to delay the next slice. A job that ran in none of
+        the intervening windows has already been late, so there is nothing
+        left to charge it for.
+        """
+        budget = self._budget()
+        assert budget.allows(now=0.0)
+        budget.note_service(6.0)
+        assert budget.allows(now=30.0)      # three windows later, nothing carried
+        assert budget.window_service_s == 0.0
+        assert budget.windows == 4
+
+    def test_as_dict_reports_the_service_that_was_actually_noted(self):
+        """The reported share, windows, lockouts and overshoot match the run.
+
+        The sequence below is: 3 s served in window 1 against a 1 s allowance
+        (2 s of overshoot), window 2 locked out paying 1 s of that debt, then
+        two 0.5 s chunks in window 3. Total service is 4 s over 30 s of wall
+        time. ``as_dict`` does not roll the window, so ``budget_windows`` is
+        the count as of the last ``allows``, which is window 3.
+        """
+        budget = self._budget()
+        assert budget.allows(now=0.0)
+        budget.note_service(3.0)
+        assert not budget.allows(now=10.0)
+        assert budget.allows(now=20.0)
+        budget.note_service(0.5)
+        assert budget.allows(now=25.0)
+        budget.note_service(0.5)
+
+        payload = budget.as_dict(now=30.0)
+        assert budget.service_s == pytest.approx(3.0 + 0.5 + 0.5)
+        assert payload["budget_allowance_s"] == pytest.approx(1.0)
+        assert payload["service_share"] == pytest.approx(4.0 / 30.0, abs=1e-6)
+        assert payload["budget_windows"] == 3
+        assert payload["budget_locked_out_windows"] == 1
+        assert payload["budget_overshoot_s"] == pytest.approx(2.0)
+        assert payload["window_service_s"] == pytest.approx(1.0)
 
 
 class TestRunnable:

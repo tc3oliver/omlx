@@ -350,12 +350,118 @@ class TestLoopLiveness:
         scheduler._shadow_job.cancelled = True
         assert not scheduler.has_requests()
 
-    def test_an_exhausted_budget_does_not_hold_the_loop_awake(self):
-        """Otherwise an idle server spins on a job it may never serve."""
+    def test_a_budget_that_can_never_grant_service_does_not_hold_the_loop_awake(self):
+        """Otherwise an idle server polls forever on a job it may not serve.
+
+        Zero percent is not a spent allowance, it is no allowance in any
+        window, so the job is never going to run and the loop has no reason to
+        keep stepping for it.
+        """
         scheduler = _make_scheduler()
         scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
         scheduler._shadow_budget.pct = 0.0
         assert not scheduler.has_requests()
+
+    def test_a_spent_window_still_holds_the_loop_awake(self):
+        """A replenishing budget makes an out-of-allowance job late, not done.
+
+        The loop only steps while has_requests() is true, so parking it here
+        would mean the window replenishes with nobody watching: on an idle
+        server no later request arrives to wake it, and the job that is one
+        window away from running never runs again.
+        """
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        budget = scheduler._shadow_budget
+        budget.note_service(budget.window_s)       # far past this window's allowance
+        assert not budget.allows()
+        assert scheduler.has_requests()
+        assert not scheduler._shadow_runnable()
+
+
+class TestForegroundRoute:
+    """The route is recorded at admission, and only for foreground requests.
+
+    Every request here sets ``is_shadow`` explicitly. ``_sparse_request``
+    returns a ``MagicMock``, whose auto-created attributes are all truthy, so
+    a request that does not say it is a foreground request would be read as
+    the recovery job's own and skipped.
+    """
+
+    def _foreground(self, scheduler, **attrs):
+        request = _sparse_request(1000, scheduler=scheduler)
+        request.is_shadow = False
+        for key, value in attrs.items():
+            setattr(request, key, value)
+        return request
+
+    def test_a_dense_request_records_the_dense_route(self):
+        scheduler = _make_scheduler()
+        request = self._foreground(
+            scheduler,
+            specprefill_indices=None,
+            _specprefill_enabled=False,
+            cached_tokens=4096,
+            remaining_tokens=list(range(2048)),
+        )
+        scheduler._note_foreground_route(request)
+        stats = scheduler.foreground_route_stats()
+        assert stats["foreground_route"] == "dense"
+        assert stats["foreground_route_tail_tokens"] == 2048
+        assert stats["foreground_route_cached_tokens"] == 4096
+
+    def test_a_prompt_served_from_cache_is_not_called_dense(self):
+        """One token is held back for the generation kickoff, so a full hit
+        arrives here with a tail of one rather than of zero."""
+        scheduler = _make_scheduler()
+        request = self._foreground(
+            scheduler,
+            specprefill_indices=None,
+            _specprefill_enabled=False,
+            cached_tokens=8191,
+            remaining_tokens=[7],
+        )
+        scheduler._note_foreground_route(request)
+        assert scheduler.foreground_route_stats()["foreground_route"] == "cache_hit"
+
+    def test_an_admitted_sparse_request_records_the_sparse_route(self):
+        scheduler = _make_scheduler()
+        request = self._foreground(
+            scheduler,
+            _specprefill_enabled=True,
+            _specprefill_threshold=4096,
+            cached_tokens=0,
+            remaining_tokens=list(range(24000)),
+        )
+        scheduler._note_foreground_route(request)
+        stats = scheduler.foreground_route_stats()
+        assert stats["foreground_route"] == "specprefill"
+        assert stats["foreground_route_threshold_tokens"] == 4096
+
+    def test_the_recovery_jobs_own_request_does_not_overwrite_the_route(self):
+        """Its dense re-read of the turn reads exactly like recovery having
+        already succeeded, which is the one reading the column must not give."""
+        scheduler = _make_scheduler()
+        foreground = self._foreground(
+            scheduler,
+            _specprefill_enabled=True,
+            cached_tokens=0,
+            remaining_tokens=list(range(24000)),
+        )
+        scheduler._note_foreground_route(foreground)
+
+        shadow = _sparse_request(1000, scheduler=scheduler)
+        shadow.is_shadow = True
+        shadow.specprefill_indices = None
+        shadow._specprefill_enabled = False
+        shadow.cached_tokens = 20480
+        shadow.remaining_tokens = [1, 2, 3]
+        scheduler._note_foreground_route(shadow)
+
+        assert scheduler.foreground_route_stats()["foreground_route"] == "specprefill"
+
+    def test_no_route_is_reported_before_one_is_recorded(self):
+        assert _make_scheduler().foreground_route_stats() is None
 
 
 class TestIdleAccounting:

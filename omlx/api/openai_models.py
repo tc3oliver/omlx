@@ -461,6 +461,19 @@ class Usage(BaseUsage):
     shadow_publishes: Optional[int] = None
     shadow_chunks: Optional[int] = None
     shadow_service_s: Optional[float] = None
+    shadow_budget_window_s: Optional[float] = None
+    shadow_budget_allowance_s: Optional[float] = None
+    shadow_window_service_s: Optional[float] = None
+    shadow_budget_windows: Optional[int] = None
+    shadow_budget_locked_out_windows: Optional[int] = None
+    shadow_budget_overshoot_s: Optional[float] = None
+    shadow_idle_wall_s: Optional[float] = None
+    shadow_idle_service_share: Optional[float] = None
+    foreground_route: Optional[str] = None
+    foreground_route_tail_tokens: Optional[int] = None
+    foreground_route_cached_tokens: Optional[int] = None
+    foreground_route_threshold_tokens: Optional[int] = None
+    foreground_route_specprefill_enabled: Optional[bool] = None
 
 
 class ChatCompletionResponse(BaseModel):

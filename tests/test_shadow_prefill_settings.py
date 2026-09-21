@@ -95,142 +95,6 @@ class TestReachesSchedulerConfig:
         assert scheduler_config.shadow_prefill_publish_mode == "progressive"
 
 
-class TestShadowUsageFields:
-    def test_absent_when_scheduler_has_no_shadow_stats(self):
-        scheduler = MagicMock(spec=[])  # no shadow_stats attribute at all
-        assert shadow_usage_fields(scheduler) is None
-
-    def test_absent_when_disabled(self):
-        scheduler = MagicMock()
-        scheduler.shadow_stats.return_value = {
-            "enabled": False,
-            "budget_pct": 0.0,
-            "service_share": 0.0,
-            "committed_tokens": 0,
-            "target_tokens": 0,
-            "processed_tokens": 0,
-            "canonical_debt_tokens": 0,
-            "runnable_steps": 0,
-            "scheduled_steps": 0,
-            "yielded_steps": 0,
-            "resumed_steps": 0,
-            "publishes": 0,
-            "chunks": 0,
-            "service_s": 0.0,
-        }
-        assert shadow_usage_fields(scheduler) is None
-
-    def test_present_with_prefix_when_enabled(self):
-        scheduler = MagicMock()
-        scheduler.shadow_stats.return_value = {
-            "enabled": True,
-            "budget_pct": 10.0,
-            "service_share": 0.05,
-            "committed_tokens": 4096,
-            "target_tokens": 8192,
-            "processed_tokens": 4096,
-            "canonical_debt_tokens": 4096,
-            "runnable_steps": 12,
-            "scheduled_steps": 3,
-            "yielded_steps": 9,
-            "resumed_steps": 2,
-            "publishes": 1,
-            "chunks": 3,
-            "service_s": 0.021,
-        }
-        fields = shadow_usage_fields(scheduler)
-        assert fields is not None
-        assert fields == {
-            "shadow_enabled": True,
-            "shadow_budget_pct": 10.0,
-            "shadow_service_share": 0.05,
-            "shadow_committed_tokens": 4096,
-            "shadow_target_tokens": 8192,
-            "shadow_processed_tokens": 4096,
-            "shadow_canonical_debt_tokens": 4096,
-            "shadow_runnable_steps": 12,
-            "shadow_scheduled_steps": 3,
-            "shadow_yielded_steps": 9,
-            "shadow_resumed_steps": 2,
-            "shadow_publishes": 1,
-            "shadow_chunks": 3,
-            "shadow_service_s": 0.021,
-        }
-
-
-class TestUsageModelsOmitShadowFieldsWhenAbsent:
-    def test_openai_usage_excludes_shadow_keys_when_disabled(self):
-        from omlx.api.openai_models import Usage
-
-        usage = Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
-        dumped = usage.model_dump(exclude_none=True)
-        assert not any(k.startswith("shadow_") for k in dumped)
-
-    def test_openai_usage_includes_shadow_keys_when_enabled(self):
-        from omlx.api.openai_models import Usage
-
-        scheduler = MagicMock()
-        scheduler.shadow_stats.return_value = {
-            "enabled": True,
-            "budget_pct": 10.0,
-            "service_share": 0.05,
-            "committed_tokens": 4096,
-            "target_tokens": 8192,
-            "processed_tokens": 4096,
-            "canonical_debt_tokens": 4096,
-            "runnable_steps": 12,
-            "scheduled_steps": 3,
-            "yielded_steps": 9,
-            "resumed_steps": 2,
-            "publishes": 1,
-            "chunks": 3,
-            "service_s": 0.021,
-        }
-        fields = shadow_usage_fields(scheduler)
-        usage = Usage(
-            prompt_tokens=10,
-            completion_tokens=5,
-            total_tokens=15,
-            **fields,
-        )
-        dumped = usage.model_dump(exclude_none=True)
-        assert dumped["shadow_enabled"] is True
-        assert dumped["shadow_scheduled_steps"] == 3
-
-    def test_anthropic_usage_excludes_shadow_keys_when_disabled(self):
-        from omlx.api.anthropic_models import AnthropicUsage
-
-        usage = AnthropicUsage(input_tokens=10, output_tokens=5)
-        dumped = usage.model_dump(exclude_none=True)
-        assert not any(k.startswith("shadow_") for k in dumped)
-
-    def test_anthropic_usage_includes_shadow_keys_when_enabled(self):
-        from omlx.api.anthropic_models import AnthropicUsage
-
-        scheduler = MagicMock()
-        scheduler.shadow_stats.return_value = {
-            "enabled": True,
-            "budget_pct": 10.0,
-            "service_share": 0.05,
-            "committed_tokens": 4096,
-            "target_tokens": 8192,
-            "processed_tokens": 4096,
-            "canonical_debt_tokens": 4096,
-            "runnable_steps": 12,
-            "scheduled_steps": 3,
-            "yielded_steps": 9,
-            "resumed_steps": 2,
-            "publishes": 1,
-            "chunks": 3,
-            "service_s": 0.021,
-        }
-        fields = shadow_usage_fields(scheduler)
-        usage = AnthropicUsage(input_tokens=10, output_tokens=5, **fields)
-        dumped = usage.model_dump(exclude_none=True)
-        assert dumped["shadow_enabled"] is True
-        assert dumped["shadow_scheduled_steps"] == 3
-
-
 def _shadow_stats(enabled: bool) -> dict[str, Any]:
     return {
         "enabled": enabled,
@@ -248,6 +112,184 @@ def _shadow_stats(enabled: bool) -> dict[str, Any]:
         "chunks": 3 if enabled else 0,
         "service_s": 0.021 if enabled else 0.0,
     }
+
+
+def _route_stats() -> dict[str, Any]:
+    """One recorded foreground route, shaped as ``Scheduler.foreground_route_stats``.
+
+    Not ``shadow_``-prefixed, and deliberately so: these describe the route
+    the *foreground* request took, so they are reported in every arm,
+    including the ones that run no recovery at all.
+    """
+    return {
+        "foreground_route": "specprefill",
+        "foreground_route_tail_tokens": 512,
+        "foreground_route_cached_tokens": 28672,
+        "foreground_route_threshold_tokens": 4096,
+        "foreground_route_specprefill_enabled": True,
+    }
+
+
+_NO_ROUTE_RECORDED = object()
+
+
+def _usage_scheduler(*, enabled: bool, route: Any = _NO_ROUTE_RECORDED) -> MagicMock:
+    """A scheduler stub that answers both telemetry methods.
+
+    A bare ``MagicMock()`` is not good enough any more. Its auto-created
+    ``foreground_route_stats`` returns a ``MagicMock``, which the merge in
+    ``shadow_usage_fields`` folds in without complaint, so the function
+    returns something that is not a dict and the test fails somewhere else
+    entirely. Every mock here answers both methods with real dicts.
+    """
+    scheduler = MagicMock(spec=["shadow_stats", "foreground_route_stats"])
+    scheduler.shadow_stats.return_value = _shadow_stats(enabled=enabled)
+    scheduler.foreground_route_stats.return_value = (
+        _route_stats() if route is _NO_ROUTE_RECORDED else route
+    )
+    return scheduler
+
+
+class TestShadowUsageFields:
+    def test_absent_when_scheduler_has_no_shadow_stats(self):
+        """Nothing at all is reserved for a build that does not have the feature."""
+        scheduler = MagicMock(spec=[])  # no shadow_stats attribute at all
+        assert shadow_usage_fields(scheduler) is None
+
+    def test_disabled_reports_itself_disabled_rather_than_vanishing(self):
+        """Configured off and not built are different results on the wire.
+
+        A build without shadow prefill reports nothing; a build that has it
+        and was configured off reports ``shadow_enabled: False`` and no other
+        ``shadow_`` key. The foreground route rides along even here, because
+        the arms that run no recovery are the controls the route series has to
+        be compared against.
+        """
+        fields = shadow_usage_fields(_usage_scheduler(enabled=False))
+        assert fields == {"shadow_enabled": False, **_route_stats()}
+        assert [k for k in fields if k.startswith("shadow_")] == ["shadow_enabled"]
+
+    def test_present_with_prefix_when_enabled(self):
+        fields = shadow_usage_fields(_usage_scheduler(enabled=True))
+        assert isinstance(fields, dict)
+        assert fields == {
+            "shadow_enabled": True,
+            "shadow_budget_pct": 10.0,
+            "shadow_service_share": 0.05,
+            "shadow_committed_tokens": 4096,
+            "shadow_target_tokens": 8192,
+            "shadow_processed_tokens": 4096,
+            "shadow_canonical_debt_tokens": 4096,
+            "shadow_runnable_steps": 12,
+            "shadow_scheduled_steps": 3,
+            "shadow_yielded_steps": 9,
+            "shadow_resumed_steps": 2,
+            "shadow_publishes": 1,
+            "shadow_chunks": 3,
+            "shadow_service_s": 0.021,
+            **_route_stats(),
+        }
+
+    def test_the_route_travels_unprefixed(self):
+        """The prefix marks recovery telemetry; the route is not recovery telemetry.
+
+        Prefixing it would put the foreground's own route behind a name that
+        says the shadow produced it, and the analysis groups on that prefix.
+        """
+        fields = shadow_usage_fields(_usage_scheduler(enabled=True))
+        for key, value in _route_stats().items():
+            assert not key.startswith("shadow_")
+            assert fields[key] == value
+
+    def test_no_route_recorded_yet_reports_only_the_shadow(self):
+        """``foreground_route_stats`` is None until a request has been admitted."""
+        fields = shadow_usage_fields(_usage_scheduler(enabled=True, route=None))
+        assert fields["shadow_enabled"] is True
+        assert not any(k.startswith("foreground_route") for k in fields)
+
+    def test_a_disabled_scheduler_with_no_route_still_says_disabled(self):
+        fields = shadow_usage_fields(_usage_scheduler(enabled=False, route=None))
+        assert fields == {"shadow_enabled": False}
+
+    def test_a_scheduler_without_the_route_method_still_reports_the_shadow(self):
+        """``foreground_route_stats`` is newer than ``shadow_stats``.
+
+        A scheduler that predates it must still produce recovery telemetry
+        rather than failing the usage assembly of every request.
+        """
+        scheduler = MagicMock(spec=["shadow_stats"])
+        scheduler.shadow_stats.return_value = _shadow_stats(enabled=True)
+        fields = shadow_usage_fields(scheduler)
+        assert fields["shadow_enabled"] is True
+        assert not any(k.startswith("foreground_route") for k in fields)
+
+
+class TestUsageModelsOmitShadowFieldsWhenAbsent:
+    def test_openai_usage_excludes_shadow_keys_when_disabled(self):
+        from omlx.api.openai_models import Usage
+
+        usage = Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+        dumped = usage.model_dump(exclude_none=True)
+        assert not any(k.startswith("shadow_") for k in dumped)
+        assert not any(k.startswith("foreground_route") for k in dumped)
+
+    def test_openai_usage_includes_shadow_keys_when_enabled(self):
+        from omlx.api.openai_models import Usage
+
+        fields = shadow_usage_fields(_usage_scheduler(enabled=True))
+        usage = Usage(
+            prompt_tokens=10,
+            completion_tokens=5,
+            total_tokens=15,
+            **fields,
+        )
+        dumped = usage.model_dump(exclude_none=True)
+        assert dumped["shadow_enabled"] is True
+        assert dumped["shadow_scheduled_steps"] == 3
+        # Declared on the model, not tolerated as an extra: pydantic drops an
+        # undeclared keyword, so surviving the dump is the assertion.
+        for key, value in _route_stats().items():
+            assert dumped[key] == value
+
+    def test_openai_usage_carries_the_route_when_recovery_is_off(self):
+        """The control arms report a route too, and that is the point of it."""
+        from omlx.api.openai_models import Usage
+
+        fields = shadow_usage_fields(_usage_scheduler(enabled=False))
+        usage = Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, **fields)
+        dumped = usage.model_dump(exclude_none=True)
+        assert dumped["shadow_enabled"] is False
+        assert dumped["foreground_route"] == "specprefill"
+        assert dumped["foreground_route_cached_tokens"] == 28672
+
+    def test_anthropic_usage_excludes_shadow_keys_when_disabled(self):
+        from omlx.api.anthropic_models import AnthropicUsage
+
+        usage = AnthropicUsage(input_tokens=10, output_tokens=5)
+        dumped = usage.model_dump(exclude_none=True)
+        assert not any(k.startswith("shadow_") for k in dumped)
+        assert not any(k.startswith("foreground_route") for k in dumped)
+
+    def test_anthropic_usage_includes_shadow_keys_when_enabled(self):
+        from omlx.api.anthropic_models import AnthropicUsage
+
+        fields = shadow_usage_fields(_usage_scheduler(enabled=True))
+        usage = AnthropicUsage(input_tokens=10, output_tokens=5, **fields)
+        dumped = usage.model_dump(exclude_none=True)
+        assert dumped["shadow_enabled"] is True
+        assert dumped["shadow_scheduled_steps"] == 3
+        for key, value in _route_stats().items():
+            assert dumped[key] == value
+
+    def test_anthropic_usage_carries_the_route_when_recovery_is_off(self):
+        from omlx.api.anthropic_models import AnthropicUsage
+
+        fields = shadow_usage_fields(_usage_scheduler(enabled=False))
+        usage = AnthropicUsage(input_tokens=10, output_tokens=5, **fields)
+        dumped = usage.model_dump(exclude_none=True)
+        assert dumped["shadow_enabled"] is False
+        assert dumped["foreground_route"] == "specprefill"
+        assert dumped["foreground_route_cached_tokens"] == 28672
 
 
 class TestResolveShadowScheduler:
@@ -403,24 +445,29 @@ class TestStreamingChatCompletionUsageAssembly:
 
     @pytest.mark.asyncio
     async def test_shadow_fields_present_in_streamed_usage_when_enabled(self):
-        scheduler = MagicMock()
-        scheduler.shadow_stats.return_value = _shadow_stats(enabled=True)
-
-        usage = await _final_usage_chunk_from_stream(scheduler)
+        usage = await _final_usage_chunk_from_stream(_usage_scheduler(enabled=True))
 
         assert usage is not None
         assert usage.get("shadow_enabled") is True
         assert usage.get("shadow_scheduled_steps") == 3
+        for key, value in _route_stats().items():
+            assert usage.get(key) == value
 
     @pytest.mark.asyncio
-    async def test_shadow_fields_absent_in_streamed_usage_when_disabled(self):
-        scheduler = MagicMock()
-        scheduler.shadow_stats.return_value = _shadow_stats(enabled=False)
+    async def test_streamed_usage_says_disabled_rather_than_going_quiet(self):
+        """The disabled arm reports its state and its route, and nothing else.
 
-        usage = await _final_usage_chunk_from_stream(scheduler)
+        This is the arm the enabled one is measured against, so a response
+        that simply omits the keys leaves the two indistinguishable from a
+        build that never had the feature.
+        """
+        usage = await _final_usage_chunk_from_stream(_usage_scheduler(enabled=False))
 
         assert usage is not None
-        assert not any(k.startswith("shadow_") for k in usage)
+        assert usage["shadow_enabled"] is False
+        assert [k for k in usage if k.startswith("shadow_")] == ["shadow_enabled"]
+        for key, value in _route_stats().items():
+            assert usage.get(key) == value
 
     @pytest.mark.asyncio
     async def test_shadow_fields_absent_in_streamed_usage_when_no_scheduler(self):
@@ -428,3 +475,4 @@ class TestStreamingChatCompletionUsageAssembly:
 
         assert usage is not None
         assert not any(k.startswith("shadow_") for k in usage)
+        assert not any(k.startswith("foreground_route") for k in usage)
