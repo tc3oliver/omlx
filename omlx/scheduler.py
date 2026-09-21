@@ -13194,12 +13194,19 @@ class Scheduler:
         target = min(len(tokens), boundary + 1)
         tokens = tokens[:target]
 
-        self._shadow_last_debt = canonical_debt(
-            prompt_tokens=len(getattr(request, "prompt_token_ids", None) or []),
-            longest_committed_prefix=(
-                self._shadow_job.committed_tokens if self._shadow_job else 0
-            ),
-        )
+        prompt_tokens = len(getattr(request, "prompt_token_ids", None) or [])
+
+        def _note_debt() -> None:
+            # After the job decision, never before it. Read early, this nets
+            # the new prompt against the committed prefix of whatever job was
+            # installed at the time — which on a turn that diverges is a
+            # lineage the session has just discarded, and the reported debt
+            # comes out one committed prefix too small for exactly that turn.
+            job = self._shadow_job
+            self._shadow_last_debt = canonical_debt(
+                prompt_tokens=prompt_tokens,
+                longest_committed_prefix=job.committed_tokens if job else 0,
+            )
 
         job = self._shadow_job
         if (
@@ -13221,6 +13228,7 @@ class Scheduler:
                 job.target_tokens,
                 job.committed_tokens,
             )
+            _note_debt()
             return
         if job is not None and not job.cancelled and job.extend(tokens):
             logger.debug(
@@ -13228,6 +13236,7 @@ class Scheduler:
                 job.target_tokens,
                 job.committed_tokens,
             )
+            _note_debt()
             return
 
         if job is not None:
@@ -13257,6 +13266,7 @@ class Scheduler:
                 source_request_id=str(getattr(request, "request_id", "")),
                 target=target,
             )
+        _note_debt()
         logger.info(
             "Shadow: queued dense re-read of %d tokens (mode=%s, budget=%.1f%%)",
             target,

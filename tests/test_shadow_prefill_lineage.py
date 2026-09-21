@@ -593,15 +593,16 @@ class TestB4CompactionDivergence:
         assert new.processed_tokens == 0
         assert new.reached_target is False
 
-    def test_the_reported_debt_is_measured_against_the_old_prefix_at_the_divergence(self):
-        """Gap: `_shadow_last_debt` is computed before the job is replaced.
+    def test_the_reported_debt_is_measured_against_the_lineage_that_owns_it(self):
+        """The debt on a diverging turn is the whole prompt, not the netted one.
 
-        `note_shadow_candidate` reads `self._shadow_job.committed_tokens` while
-        the *old* job is still installed, so the debt reported on the turn that
-        diverges is netted against a canonical prefix that belongs to a
-        lineage the session has just discarded — 16,384 - 8,192 rather than
-        the 16,384 the new job actually owes. The next turn reports it
-        correctly, because by then the committed count is the new job's own.
+        `_shadow_last_debt` used to be computed before the job decision, so it
+        netted the new prompt against the committed prefix of whatever job was
+        installed at the time. On the turn that diverges that is a lineage the
+        session has just discarded, and the reported debt came out one whole
+        committed prefix too small — 16,384 - 8,192 for a prompt that owed all
+        16,384. Only that turn was wrong, which is exactly what makes it worth
+        a test: the next turn nets against the new job and looks right.
         """
         scheduler = _make_scheduler()
         self._started_job(scheduler, published=2 * BLOCK)
@@ -609,7 +610,7 @@ class TestB4CompactionDivergence:
         scheduler.note_shadow_candidate(
             _sparse_request_on(self._compacted(), rid="r2", scheduler=scheduler)
         )
-        assert scheduler.shadow_stats()["canonical_debt_tokens"] == 4 * BLOCK - 2 * BLOCK
+        assert scheduler.shadow_stats()["canonical_debt_tokens"] == 4 * BLOCK
 
         # The turn after the divergence nets against the new lineage's own
         # committed count, which is zero, and reports the whole prompt.
