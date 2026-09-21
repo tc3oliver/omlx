@@ -369,21 +369,35 @@ class TestLoopLiveness:
         scheduler._shadow_budget.pct = 0.0
         assert not scheduler.has_requests()
 
-    def test_a_spent_window_still_holds_the_loop_awake(self):
-        """A replenishing budget makes an out-of-allowance job late, not done.
+    def test_a_spent_window_parks_the_loop_and_a_roll_wakes_it(self):
+        """An out-of-allowance job is late, and waiting is not work.
 
-        The loop only steps while has_requests() is true, so parking it here
-        would mean the window replenishes with nobody watching: on an idle
-        server no later request arrives to wake it, and the job that is one
-        window away from running never runs again.
+        The engine loop re-reads has_requests() once per step_interval whether
+        or not it stepped last time, so parking it here costs at most 50 ms of
+        latency on the roll. Holding it awake instead costs a full scheduler
+        step 20 times a second for a job that may not run, and each of those
+        steps advances the counter that gates the process-global Metal cache
+        clear.
         """
         scheduler = _make_scheduler()
         scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
         budget = scheduler._shadow_budget
         budget.note_service(budget.window_s)       # far past this window's allowance
         assert not budget.allows()
-        assert scheduler.has_requests()
+        assert not scheduler.has_requests()
         assert not scheduler._shadow_runnable()
+
+        # One window of lockout, because the overrun is carried forward and
+        # the carry is capped at a single allowance. The roll has to be taken
+        # a window at a time: a carry is computed once per roll however many
+        # windows it skips, so jumping two at once discharges nothing.
+        budget.window_start_s -= budget.window_s
+        assert not budget.allows()
+        assert not scheduler.has_requests()
+
+        budget.window_start_s -= budget.window_s
+        assert budget.allows()
+        assert scheduler.has_requests()
 
 
 class TestFinishedJobStopsRunning:

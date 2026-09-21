@@ -73,6 +73,7 @@ from .prefill_progress import get_prefill_tracker
 from .prefill_transient_tracker import PrefillTransientTracker
 from .request import Request, RequestOutput, RequestStatus, SamplingParams
 from .shadow_prefill import (
+    MAX_BLOCKED_IDLE_STEPS,
     MAX_CONSECUTIVE_YIELDS,
     PublishMode,
     DEFAULT_BUDGET_WINDOW_S,
@@ -2151,6 +2152,10 @@ class Scheduler:
         # idle step leaves no window in which an arriving request can announce
         # itself.
         self._consecutive_idle_steps = 0
+        # Idle steps in a row on which the job was allowed to run and did not.
+        # See _shadow_note_blocked_step: this is the deadline that keeps a
+        # latent runtime state from pinning the engine loop forever.
+        self._shadow_blocked_idle_steps = 0
         # Requests that exist but whose admission has not run yet. Admission
         # happens on the same single-worker executor as step(), so between the
         # HTTP layer accepting a request and add_request() running, the
@@ -10260,13 +10265,22 @@ class Scheduler:
         and has not reached its target. A finished, cancelled or dropped job
         must not hold the loop awake, or an idle server spins forever.
 
-        The current window's allowance is deliberately *not* part of the
-        predicate. The budget replenishes, so a job that is out of allowance
-        right now is waiting rather than finished, and reporting no work would
-        park the loop until some unrelated request happened to wake it — which
-        on an idle server is never. A step that finds no allowance returns
-        ``has_work=False``, and the loop's own idle wait (``step_interval``,
-        50 ms, interruptible by an arriving request) is what paces the poll.
+        A spent window is not work either. An earlier version left the
+        allowance out of this predicate on the belief that reporting no work
+        would park the loop until an unrelated request woke it, which on an
+        idle server is never. That is not what the loop does: it re-reads this
+        predicate once per ``step_interval`` whether or not it stepped last
+        time, so a job waiting for its window to replenish is picked up within
+        50 ms of the roll either way.
+
+        The difference is what happens in between. Holding the predicate true
+        makes the loop run a full scheduler step 20 times a second for a job
+        it may not serve, and those steps are not free: each one advances
+        ``_step_counter``, which gates ``gc.collect()`` and the periodic
+        process-global ``mx.clear_cache()``. A capped recovery job waiting on
+        an otherwise idle server therefore drove a process-wide buffer-pool
+        clear roughly every 26 seconds, and that pool is shared with every
+        other model the process serves.
 
         A budget of zero percent is different in kind: it grants no service in
         any window, so its job is not waiting, it is never going to run. That
@@ -10280,7 +10294,7 @@ class Scheduler:
         job = self._shadow_job
         if job is None or job.cancelled or job.done:
             return False
-        return True
+        return self._shadow_budget.allows()
 
     def has_pending_route_preflight_cleanup(self) -> bool:
         """Return whether finished-request memory is still being reclaimed.
@@ -13552,6 +13566,42 @@ class Scheduler:
         else:
             logger.info("Shadow: yielding a chunk to %s", reason)
 
+    def _shadow_note_blocked_step(self) -> None:
+        """Bound how long a live job may hold the loop without being served.
+
+        The engine is idle, the window grants service, and the job still did
+        not run. Something outside the budget refused it, and the one such
+        condition this runtime can leave latent is a SpecPrefill RoPE wrapper
+        that was never cleaned up: ``_unwrap_rope`` documents the leftover
+        wrapper as an expected state (#766), ``_specprefill_rope_installed``
+        is right to refuse a dense forward under it, and nothing the recovery
+        job does will ever take it off.
+
+        The yield limit does not cover this. ``consecutive_yields`` is only
+        raised from inside a chunk and no chunk is ever reached here, so
+        without a deadline the job never runs, never finishes and never gives
+        up — on a loop that keeps stepping for it and on an engine that
+        cannot become quiescent while it is live. Recovery is allowed to lose
+        its work; it is not allowed to be the reason a model cannot unload.
+        """
+        if not self._shadow_budget.allows():
+            # The budget is the reason, which is ordinary waiting rather than
+            # a stall. `_has_shadow_work` parks the loop for that case.
+            self._shadow_blocked_idle_steps = 0
+            return
+        self._shadow_blocked_idle_steps += 1
+        if self._shadow_blocked_idle_steps < MAX_BLOCKED_IDLE_STEPS:
+            return
+        job = self._shadow_job
+        logger.warning(
+            "Shadow: dropping job after %d idle steps it was allowed to run "
+            "and could not (%d tokens committed)",
+            self._shadow_blocked_idle_steps,
+            job.committed_tokens if job is not None else 0,
+        )
+        self._shadow_blocked_idle_steps = 0
+        self._shadow_drop_job("blocked")
+
     def _shadow_publish(self, job: ShadowJob, boundary: int, state: Any) -> None:
         """Hand a boundary-aligned canonical prefix to the ordinary store path.
 
@@ -13847,6 +13897,25 @@ class Scheduler:
             or self._pending_async_removes
             or self._pending_reclaim_request
             or self._specprefill_rope_installed()
+        )
+
+    def _shadow_engine_has_foreground(self) -> bool:
+        """Real foreground work, as distinct from ``_shadow_foreground_busy``.
+
+        That predicate also reports a SpecPrefill RoPE wrapper installed on the
+        shared model. For deciding whether a dense forward is safe that is
+        right. For deciding whether the *engine* is busy it is not: the wrapper
+        can be left installed with no request behind it (#766), and reading
+        that as a busy engine is what let a job block on it indefinitely
+        without anything noticing.
+        """
+        return bool(
+            self.waiting
+            or self.prefilling
+            or self.running
+            or self._pending_async_removes
+            or self._pending_reclaim_request
+            or self._shadow_inbound_count()
         )
 
     def _shadow_note_step(self, did_foreground_work: bool) -> None:
@@ -14208,6 +14277,7 @@ class Scheduler:
         if self._shadow_enabled():
             self._shadow_note_step(bool(output.has_work))
             if self._shadow_runnable():
+                self._shadow_blocked_idle_steps = 0
                 self._shadow_counters.runnable_steps += 1
                 ran = self._shadow_step()
                 # Reset on a yield too. The two-idle-step rule exists to leave
@@ -14234,6 +14304,14 @@ class Scheduler:
                     and not self._shadow_inbound_count()
                 ):
                     self._shadow_counters.runnable_steps += 1
+                if self._shadow_engine_has_foreground():
+                    # A busy engine is a reason, and it ends. The loop would be
+                    # stepping for the foreground anyway.
+                    self._shadow_blocked_idle_steps = 0
+                else:
+                    self._shadow_note_blocked_step()
+            else:
+                self._shadow_blocked_idle_steps = 0
 
         return output
 
@@ -14303,6 +14381,7 @@ class Scheduler:
         self._shadow_prev_step_idle = False
         self._shadow_job_live = False
         self._consecutive_idle_steps = 0
+        self._shadow_blocked_idle_steps = 0
         self._foreground_route = {}
         self._foreground_routes.clear()
         _mtp_priming.clear_owned(getattr(self, "model", None))

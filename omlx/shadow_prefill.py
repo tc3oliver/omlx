@@ -49,6 +49,18 @@ DEFAULT_BUDGET_PCT = 0.0
 # retrying forever only keeps an idle engine awake.
 MAX_CONSECUTIVE_YIELDS = 8
 
+# How many consecutive idle steps a job may be *allowed* to run and still not
+# run before it is given up on. This is a different condition from a yield: a
+# yield is raised from inside a chunk, and the case this bounds never reaches
+# one. The engine is idle, the window grants service, and the runnable
+# predicate still says no — which on this runtime means a SpecPrefill RoPE
+# wrapper is installed with no request behind it, a state `_unwrap_rope`
+# documents as expected. Nothing the recovery job does takes it off, so
+# without a deadline the job never runs, never finishes and never gives up,
+# on a loop that keeps stepping for it. At the 50 ms step interval this is
+# about ten seconds.
+MAX_BLOCKED_IDLE_STEPS = 200
+
 
 class PublishMode(str, Enum):
     """When a shadow job hands canonical state to the prefix cache."""
