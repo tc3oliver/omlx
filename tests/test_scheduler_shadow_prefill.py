@@ -498,6 +498,40 @@ class TestTheWholeStepIsCharged:
         assert scheduler._shadow_budget.service_s > 0
 
 
+class TestTelemetrySurvivesNothing:
+    """An engine switch must not splice two runs into one share.
+
+    `reset()` cancels the recovery job, and the counters, the idle
+    denominator and the budget's own wall clock used to survive it. The two
+    service shares then covered two runs with nothing on the wire saying so.
+    """
+
+    def test_reset_clears_the_recovery_telemetry(self):
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        scheduler._shadow_counters.service_s = 12.0
+        scheduler._shadow_budget.note_service(12.0)
+        scheduler._shadow_idle_wall_s = 30.0
+        scheduler._shadow_note_step(did_foreground_work=False)
+        scheduler.reset()
+        stats = scheduler.shadow_stats()
+        assert stats["service_s"] == 0.0
+        assert stats["idle_wall_s"] == 0.0
+        assert stats["idle_service_share"] is None
+        assert scheduler._shadow_budget.service_s == 0.0
+        assert scheduler.foreground_route_stats() is None
+
+    def test_a_job_dropped_mid_interval_still_counted_its_interval(self):
+        """The seconds it spent are already in the numerator, so discarding
+        the interval from the denominator is what pushed the share above one."""
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        scheduler._shadow_note_step(did_foreground_work=False)
+        scheduler._shadow_drop_job("chunk_failed")
+        scheduler._shadow_note_step(did_foreground_work=False)
+        assert scheduler._shadow_idle_wall_s > 0.0
+
+
 class TestRouteIsKeyedByRequest:
     """Admission and response assembly are a whole generation apart.
 

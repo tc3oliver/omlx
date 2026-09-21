@@ -434,4 +434,9 @@ def shadow_usage_fields(
         # every arm — including the two that run no recovery at all, which are
         # the controls the route series has to be compared against.
         return {"shadow_enabled": False, **(route or {})}
-    return {f"shadow_{key}": value for key, value in stats.items()} | (route or {})
+    # `dict(route or {})` rather than `| (route or {})`: the `|` operator
+    # defers to the right operand's `__ror__` for anything that defines one,
+    # so a proxy object in that position made this function return something
+    # that was not a dict while its signature said otherwise. The disabled
+    # branch above unpacks and is total; these two now agree.
+    return {f"shadow_{key}": value for key, value in stats.items()} | dict(route or {})

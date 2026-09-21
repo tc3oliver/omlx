@@ -2144,6 +2144,8 @@ class Scheduler:
         # Whether the previous step found the engine idle, which a chunk must
         # not clear: the chunk ran inside an offered interval.
         self._shadow_prev_step_idle = False
+        # Whether a job was live as of the last step. See _shadow_note_step.
+        self._shadow_job_live = False
         # Steps in a row with nothing to do. A shadow chunk holds the
         # interpreter lock for its whole duration, so starting one on the first
         # idle step leaves no window in which an arriving request can announce
@@ -13216,6 +13218,12 @@ class Scheduler:
 
         if job is not None:
             self._shadow_drop_job("replaced")
+        # A job created from nothing starts its own idle accounting. The
+        # engine parks when there is no work, so `_shadow_last_step_s` can be
+        # arbitrarily stale, and the first step after the park would otherwise
+        # charge the whole parked gap to the offered-idle denominator.
+        self._shadow_last_step_s = None
+        self._shadow_prev_step_idle = False
         self._shadow_job = ShadowJob(
             session_key=str(getattr(request, "request_id", "shadow")),
             tokens=tokens,
@@ -13859,8 +13867,16 @@ class Scheduler:
         # in for that: a chunk resets it, so the chunk's own seconds would be
         # charged to service and not to the denominator, and the share could
         # come out above one.
+        # Whether a job was live when the interval *started*, not now. A job
+        # dropped or parked inside an interval was offered that interval, and
+        # reading the flag at the end discards it from the denominator while
+        # the seconds it spent are already in the numerator — which is how the
+        # reported share came out above one.
+        was_live = self._shadow_job_live
         job = self._shadow_job
-        live = job is not None and not job.done and not job.cancelled
+        self._shadow_job_live = (
+            job is not None and not job.done and not job.cancelled
+        )
         busy = bool(
             did_foreground_work
             or self._shadow_foreground_busy()
@@ -13870,10 +13886,13 @@ class Scheduler:
         # the idle-to-busy transition charged the whole of the first busy
         # step — a multi-second foreground prefill on this workload — to the
         # denominator, once per turn.
-        if self._shadow_prev_step_idle and not busy and last is not None and live:
+        if self._shadow_prev_step_idle and not busy and last is not None and was_live:
             self._shadow_idle_wall_s += max(0.0, now - last)
         if busy:
-            if self._consecutive_idle_steps and live:
+            # A yield is about the job as it stands now, not about the
+            # interval that just ended: the engine got busy and a live job
+            # stood down for it.
+            if self._consecutive_idle_steps and self._shadow_job_live:
                 self._shadow_counters.yielded_steps += 1
             self._consecutive_idle_steps = 0
             self._shadow_prev_step_idle = False
@@ -14273,6 +14292,19 @@ class Scheduler:
     def reset(self) -> None:
         """Reset the scheduler state."""
         self.cancel_shadow_work("reset")
+        # The recovery telemetry has to go with it. Left alone, the budget's
+        # own wall clock, its window, the counters and the idle denominator
+        # all survive an engine switch, and the two service shares then splice
+        # two runs together with nothing on the wire to say so.
+        self._shadow_budget.reset()
+        self._shadow_counters = ShadowCounters()
+        self._shadow_idle_wall_s = 0.0
+        self._shadow_last_step_s = None
+        self._shadow_prev_step_idle = False
+        self._shadow_job_live = False
+        self._consecutive_idle_steps = 0
+        self._foreground_route = {}
+        self._foreground_routes.clear()
         _mtp_priming.clear_owned(getattr(self, "model", None))
         with suppress(Exception):
             get_decode_activity().remove(self._decode_activity_key)
