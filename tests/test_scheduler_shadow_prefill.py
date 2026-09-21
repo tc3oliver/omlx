@@ -8,6 +8,7 @@ background-densification prototype, so a regression there fails loudly rather
 than being rediscovered by a later review.
 """
 
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -497,6 +498,52 @@ class TestTheWholeStepIsCharged:
         assert scheduler._shadow_budget.service_s > 0
 
 
+class TestRouteIsKeyedByRequest:
+    """Admission and response assembly are a whole generation apart.
+
+    With `max_num_seqs` at its default of 256, a second request admitted in
+    that gap used to overwrite a single slot, and the first request's usage
+    then carried the second one's route. Wrong without looking wrong is the
+    one failure mode a measurement column must not have.
+    """
+
+    def _foreground(self, scheduler, rid, **attrs):
+        request = _sparse_request(1000, rid=rid, scheduler=scheduler)
+        request.is_shadow = False
+        for key, value in attrs.items():
+            setattr(request, key, value)
+        return request
+
+    def test_a_later_admission_does_not_overwrite_an_earlier_route(self):
+        scheduler = _make_scheduler()
+        scheduler._note_foreground_route(self._foreground(
+            scheduler, "a", specprefill_indices=None, _specprefill_enabled=False,
+            cached_tokens=0, remaining_tokens=list(range(40000))))
+        scheduler._note_foreground_route(self._foreground(
+            scheduler, "b", specprefill_indices=None, _specprefill_enabled=False,
+            cached_tokens=8191, remaining_tokens=[7]))
+
+        first = scheduler.foreground_route_stats("a")
+        second = scheduler.foreground_route_stats("b")
+        assert first["foreground_route"] == "dense"
+        assert first["foreground_route_tail_tokens"] == 40000
+        assert second["foreground_route"] == "cache_hit"
+
+    def test_an_unknown_request_reports_nothing(self):
+        scheduler = _make_scheduler()
+        scheduler._note_foreground_route(self._foreground(
+            scheduler, "a", specprefill_indices=None, _specprefill_enabled=False,
+            cached_tokens=0, remaining_tokens=list(range(40000))))
+        assert scheduler.foreground_route_stats("nope") is None
+
+    def test_a_one_token_prompt_with_nothing_cached_is_not_a_cache_hit(self):
+        scheduler = _make_scheduler()
+        scheduler._note_foreground_route(self._foreground(
+            scheduler, "a", specprefill_indices=None, _specprefill_enabled=False,
+            cached_tokens=0, remaining_tokens=[7]))
+        assert scheduler.foreground_route_stats("a")["foreground_route"] == "dense"
+
+
 class TestIdleWallAccounting:
     """The denominator for "of the time it was offered, how much did it use".
 
@@ -522,13 +569,56 @@ class TestIdleWallAccounting:
     def test_a_chunk_does_not_erase_the_interval_it_ran_in(self):
         """A chunk resets the idle run, and its own seconds are still offered
         time. Charging them to service and not to the denominator would let
-        the reported share come out above one, which is not a share."""
+        the reported share come out above one, which is not a share.
+
+        The reset of `_consecutive_idle_steps` is what `step()` does after a
+        chunk, and standing it in here is the only way to reach the case
+        without a model. The assertion is on the reported share as well as on
+        the accumulator, so a refactor that moved the reset would still be
+        caught by the property rather than only by the mechanism.
+        """
         scheduler = _make_scheduler()
         scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
         scheduler._shadow_note_step(did_foreground_work=False)
-        scheduler._consecutive_idle_steps = 0      # what a chunk leaves behind
+        scheduler._consecutive_idle_steps = 0      # what step() does after a chunk
         scheduler._shadow_note_step(did_foreground_work=False)
         assert scheduler._shadow_idle_wall_s > 0.0
+
+    def test_a_busy_step_after_an_idle_one_is_not_offered_time(self):
+        """A multi-second foreground prefill is not time the job was offered.
+        Accruing the interval before the busy check charged one whole first
+        chunk to the denominator on every turn."""
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        scheduler._shadow_note_step(did_foreground_work=False)
+        before = scheduler._shadow_idle_wall_s
+        scheduler._shadow_note_step(did_foreground_work=True)
+        assert scheduler._shadow_idle_wall_s == before
+
+    def test_the_reported_idle_share_never_exceeds_one(self):
+        """Service is a subset of offered time, so their ratio is a share.
+
+        Chunks are stood in for by a stub that sleeps, charges itself and
+        resets the idle run exactly as `step()` does around a real one, which
+        is as close to the loop as this gets without a model.
+        """
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        chunk_s = 0.004
+
+        def fake_chunk():
+            time.sleep(chunk_s)
+            scheduler._shadow_counters.service_s += chunk_s
+            scheduler._consecutive_idle_steps = 0
+            return True
+
+        for _ in range(6):
+            scheduler._shadow_note_step(did_foreground_work=False)
+            fake_chunk()
+        scheduler._shadow_note_step(did_foreground_work=False)
+        share = scheduler.shadow_stats()["idle_service_share"]
+        assert share is not None
+        assert 0.0 < share <= 1.0
 
     def test_nothing_accrues_without_a_job(self):
         scheduler = _make_scheduler()

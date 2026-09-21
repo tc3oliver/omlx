@@ -1603,6 +1603,12 @@ def _expected_chunk_len(step_size: int, remaining: int, kv_total: int, boundary_
             next_n = min(next_n, delta)
     return max(1, next_n)
 
+# How many per-request routes to keep. Each is read once, at that request's
+# own response assembly, so the map only needs to outlive the requests in
+# flight; the cap is there so an aborted request cannot leak one forever.
+_FOREGROUND_ROUTE_MAX = 512
+
+
 @dataclass
 class SchedulerConfig:
     """Configuration for the scheduler."""
@@ -2230,9 +2236,13 @@ class Scheduler:
         # blocking the scheduler step that continues existing decode/prefill.
         self._cache_freshness_waits: dict[str, _CacheFreshnessWait] = {}
         self._prefix_cache_prepared: set[str] = set()
-        # The last foreground prefill route, recorded at admission beside the
+        # The foreground prefill route, recorded at admission beside the
         # preparation above, which is where the numbers it reports are set.
+        # Keyed by request id, because admission and response assembly are a
+        # whole generation apart and a concurrent request would otherwise
+        # overwrite the slot. `_foreground_route` is the unkeyed fallback.
         self._foreground_route: dict = {}
+        self._foreground_routes: dict[str, dict] = {}
 
         # Mapping between our request IDs and BatchGenerator UIDs
         self.request_id_to_uid: dict[str, int] = {}
@@ -13028,38 +13038,67 @@ class Scheduler:
             tail = len(remaining) if remaining is not None else None
             sparse = getattr(request, "specprefill_indices", None) is not None
             enabled = bool(getattr(request, "_specprefill_enabled", False))
+            cached = getattr(request, "cached_tokens", None)
             threshold = getattr(request, "_specprefill_threshold", None)
             if threshold is None and enabled:
                 threshold = DEFAULT_THRESHOLD
             if sparse:
                 route = "specprefill"
-            elif tail is not None and tail <= 1:
+            elif tail is not None and tail <= 1 and (cached or 0) > 0:
                 # The prefill path holds the last token back for the
                 # generation kickoff, so a prompt served entirely from cache
-                # arrives here with one token left, not zero.
+                # arrives here with one token left, not zero. A one-token
+                # prompt with nothing cached looks the same and is not a hit,
+                # which is why the cached count is part of the test.
                 route = "cache_hit"
             else:
                 route = "dense"
-            self._foreground_route = {
+            recorded = {
                 "foreground_route": route,
                 "foreground_route_tail_tokens": tail,
-                "foreground_route_cached_tokens": getattr(
-                    request, "cached_tokens", None
-                ),
+                "foreground_route_cached_tokens": cached,
                 "foreground_route_threshold_tokens": threshold,
                 "foreground_route_specprefill_enabled": enabled,
+                # Without this, a build with no draft model reports
+                # `specprefill_enabled: true, route: dense` — the same
+                # signature as a prompt that fell below the threshold, which
+                # is exactly the confound this column exists to remove.
+                "foreground_route_draft_model": (
+                    self._specprefill_draft_model is not None
+                ),
             }
+            self._foreground_route = recorded
+            rid = str(getattr(request, "request_id", "") or "")
+            if rid:
+                self._foreground_routes[rid] = recorded
+                # Bounded: the map is only read once, at this request's own
+                # response assembly, and an aborted request never reads it.
+                while len(self._foreground_routes) > _FOREGROUND_ROUTE_MAX:
+                    self._foreground_routes.pop(
+                        next(iter(self._foreground_routes)), None
+                    )
         except Exception:  # noqa: BLE001
+            # Clear rather than leave the previous request's route installed:
+            # a missing route is a gap, a wrong one is a wrong measurement.
+            self._foreground_route = {}
             logger.debug("Could not record the foreground route", exc_info=True)
 
-    def foreground_route_stats(self) -> dict | None:
-        """The last recorded foreground route, or None if none was recorded.
+    def foreground_route_stats(self, request_id: str | None = None) -> dict | None:
+        """The recorded route for *request_id*, or the last one recorded.
 
-        Scheduler-scoped rather than request-scoped: the experiment this
-        serves issues one request at a time, and carrying the value out
-        through ``RequestOutput`` would touch every usage assembly site in the
-        server for a field only the experiment reads.
+        Keyed, because the route is written at admission and read at response
+        assembly and the whole generation sits between them. With
+        ``max_num_seqs`` at its default of 256, any request admitted in that
+        gap overwrote the slot, and the first request's usage then carried
+        the second one's route — wrong without looking wrong, which is the
+        one failure mode a measurement column must not have.
+
+        The unkeyed form is kept for a caller that has no request id to hand
+        and is correct only at concurrency one.
         """
+        if request_id is not None:
+            entry = self._foreground_routes.get(request_id)
+            return dict(entry) if entry else None
         return dict(self._foreground_route) if self._foreground_route else None
 
     def note_shadow_candidate(self, request: Any) -> None:
@@ -13090,6 +13129,13 @@ class Scheduler:
 
         if not self._shadow_enabled():
             _decline("not_enabled")
+            return
+        if self._shadow_budget.pct <= 0:
+            # The feature is on and the budget grants nothing in any window,
+            # so the job would never run. Declining here rather than queueing
+            # it keeps the prompt's whole token list from being retained for
+            # the life of the session for no possible benefit.
+            _decline("no_budget")
             return
         if getattr(request, "specprefill_indices", None) is None:
             _decline("not_sparse")
@@ -13813,18 +13859,21 @@ class Scheduler:
         # in for that: a chunk resets it, so the chunk's own seconds would be
         # charged to service and not to the denominator, and the share could
         # come out above one.
-        if (
-            self._shadow_prev_step_idle
-            and last is not None
-            and self._shadow_job is not None
-        ):
-            self._shadow_idle_wall_s += max(0.0, now - last)
-        if (
+        job = self._shadow_job
+        live = job is not None and not job.done and not job.cancelled
+        busy = bool(
             did_foreground_work
             or self._shadow_foreground_busy()
             or self._shadow_inbound_count()
-        ):
-            if self._consecutive_idle_steps and self._shadow_job is not None:
+        )
+        # Both ends idle, or the interval is not offered time. Accruing it on
+        # the idle-to-busy transition charged the whole of the first busy
+        # step — a multi-second foreground prefill on this workload — to the
+        # denominator, once per turn.
+        if self._shadow_prev_step_idle and not busy and last is not None and live:
+            self._shadow_idle_wall_s += max(0.0, now - last)
+        if busy:
+            if self._consecutive_idle_steps and live:
                 self._shadow_counters.yielded_steps += 1
             self._consecutive_idle_steps = 0
             self._shadow_prev_step_idle = False
@@ -14152,9 +14201,15 @@ class Scheduler:
                     # A shadow chunk is work, so the engine loop keeps
                     # stepping rather than sleeping between chunks.
                     output.has_work = True
-            elif self._shadow_job is not None and not self._shadow_job.cancelled:
+            elif (
+                self._shadow_job is not None
+                and not self._shadow_job.cancelled
+                and not self._shadow_job.done
+            ):
                 # Distinguish "no service because the budget is spent" from
-                # "no service because the engine was never idle".
+                # "no service because the engine was never idle". A finished
+                # job is neither, so it is excluded here as it is in the
+                # runnable predicate.
                 if (
                     not self._shadow_foreground_busy()
                     and not self._shadow_inbound_count()

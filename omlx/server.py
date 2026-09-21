@@ -4440,7 +4440,13 @@ async def create_chat_completion(
                         else None
                     ),
                     total_time=round(elapsed, 2),
-                    **(shadow_usage_fields(resolve_shadow_scheduler(engine)) or {}),
+                    **(
+                        shadow_usage_fields(
+                            resolve_shadow_scheduler(engine),
+                            getattr(output, "request_id", None),
+                        )
+                        or {}
+                    ),
                 ),
             ).model_dump_json(exclude_none=True)
 
@@ -5886,7 +5892,13 @@ async def stream_chat_completion(
                         if metric_gen_duration > 0
                         else None
                     ),
-                    **(shadow_usage_fields(resolve_shadow_scheduler(engine)) or {}),
+                    **(
+                        shadow_usage_fields(
+                            resolve_shadow_scheduler(engine),
+                            getattr(last_output, "request_id", None),
+                        )
+                        or {}
+                    ),
                 ),
             )
             yield f"data: {usage_chunk.model_dump_json(exclude_none=True)}\n\n"
@@ -6304,7 +6316,10 @@ async def stream_anthropic_messages(
         input_tokens=actual_input_tokens,
         cached_tokens=actual_cached_tokens,
         request_uses_cache_control=uses_cache_control,
-        shadow_fields=shadow_usage_fields(resolve_shadow_scheduler(engine)),
+        shadow_fields=shadow_usage_fields(
+            resolve_shadow_scheduler(engine),
+            getattr(last_output, "request_id", None),
+        ),
     )
 
     # Record metrics
@@ -6748,7 +6763,10 @@ async def create_anthropic_message(
                 thinking=cleaned_thinking if cleaned_thinking else None,
                 cached_tokens=output.cached_tokens,
                 request_uses_cache_control=request_has_cache_control(request),
-                shadow_fields=shadow_usage_fields(resolve_shadow_scheduler(engine)),
+                shadow_fields=shadow_usage_fields(
+                    resolve_shadow_scheduler(engine),
+                    getattr(output, "request_id", None),
+                ),
             )
 
             return response.model_dump_json()

@@ -108,6 +108,10 @@ class ShadowBudget:
 
     pct: float = DEFAULT_BUDGET_PCT
     window_s: float = DEFAULT_BUDGET_WINDOW_S
+    # A non-positive window is a misconfiguration and is corrected in
+    # __post_init__ rather than interpreted. Left alone it published
+    # `budget_allowance_s: 0.0` beside a non-zero service share, which is
+    # telemetry that contradicts itself.
     # Lifetime, for reporting: this is the measured recovery compute share.
     service_s: float = 0.0
     wall_start_s: float = field(default_factory=time.perf_counter)
@@ -118,10 +122,14 @@ class ShadowBudget:
     locked_out_windows: int = 0
     overshoot_s: float = 0.0
 
+    def __post_init__(self) -> None:
+        if self.window_s <= 0:
+            self.window_s = DEFAULT_BUDGET_WINDOW_S
+
     @property
     def allowance_s(self) -> float:
         """Seconds of service granted at the start of each window."""
-        if self.pct <= 0 or self.window_s <= 0:
+        if self.pct <= 0:
             return 0.0
         return (self.pct / 100.0) * self.window_s
 
@@ -135,21 +143,26 @@ class ShadowBudget:
 
     def roll(self, now: float | None = None) -> None:
         """Advance to the current window, carrying at most one allowance of debt."""
-        if self.window_s <= 0:
-            return
         now = now if now is not None else time.perf_counter()
         elapsed = now - self.window_start_s
         if elapsed < self.window_s:
             return
         skipped = int(elapsed // self.window_s)
         allowance = self.allowance_s
+        # Carry the overrun, capped at one allowance. It is not discharged by
+        # windows the job did not run in: the gap between two `allows` calls
+        # cannot tell "the job had nothing to do" from "the foreground was
+        # busy for a minute", and the second is the case the budget exists
+        # for. Discharging on the gap meant any busy period longer than two
+        # windows wiped the debt, so the cap stopped holding on exactly the
+        # sessions it was written for.
         carried = min(max(0.0, self.window_service_s - allowance), allowance)
-        if carried > 0:
+        # A window is locked out when the debt it opens with leaves no
+        # allowance at all. A window that opens part-spent still grants
+        # service, and counting it as a lockout reported 500 of them across
+        # 667 windows where the true count was zero.
+        if carried >= allowance > 0:
             self.locked_out_windows += 1
-        if skipped > 1:
-            # Windows the job did not run in discharge the debt: it has already
-            # been late for them.
-            carried = 0.0
         self.window_service_s = carried
         self.window_start_s += skipped * self.window_s
         self.windows += skipped
@@ -157,10 +170,6 @@ class ShadowBudget:
     def allows(self, now: float | None = None) -> bool:
         if self.pct <= 0:
             return False
-        if self.window_s <= 0:
-            # Degenerate configuration: no window, so no replenishment. Fall
-            # back to the lifetime share rather than granting unbounded service.
-            return self.share(now) < (self.pct / 100.0)
         self.roll(now)
         return self.window_service_s < self.allowance_s
 
@@ -360,7 +369,12 @@ def shadow_is_runnable(
 
 
 def apply_shadow_prefill_settings(scheduler_config: object, model_settings: object) -> None:
-    """Carry a model's three shadow-prefill knobs onto a shared ``SchedulerConfig``.
+    """Carry a model's shadow-prefill knobs onto a shared ``SchedulerConfig``.
+
+    Three of the four: ``shadow_prefill_budget_window_s`` is deliberately not
+    exposed per model. It is the grain the ceiling is enforced at rather than
+    the ceiling, changing it changes what the reported share means, and no
+    experiment here varies it. It stays at its ``SchedulerConfig`` default.
 
     Mirrors how ``model_name``/``model_path`` are wired per model at engine
     load: shadow prefill is scheduler-owned, not per-request, so its settings
@@ -395,7 +409,9 @@ def resolve_shadow_scheduler(engine: object) -> object | None:
         return None
 
 
-def shadow_usage_fields(scheduler: object) -> dict | None:
+def shadow_usage_fields(
+    scheduler: object, request_id: str | None = None
+) -> dict | None:
     """``shadow_``-prefixed usage telemetry from a scheduler, or ``None``.
 
     Returns ``None`` (rather than a dict of zeros) whenever the scheduler has
@@ -411,7 +427,7 @@ def shadow_usage_fields(scheduler: object) -> dict | None:
     if not callable(stats_fn):
         return None
     route_fn = getattr(scheduler, "foreground_route_stats", None)
-    route = route_fn() if callable(route_fn) else None
+    route = route_fn(request_id) if callable(route_fn) else None
     stats = stats_fn()
     if not stats.get("enabled"):
         # The route is a property of the foreground, so it is reported in

@@ -474,6 +474,7 @@ class Usage(BaseUsage):
     foreground_route_cached_tokens: Optional[int] = None
     foreground_route_threshold_tokens: Optional[int] = None
     foreground_route_specprefill_enabled: Optional[bool] = None
+    foreground_route_draft_model: Optional[bool] = None
 
 
 class ChatCompletionResponse(BaseModel):

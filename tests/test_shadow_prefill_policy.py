@@ -10,6 +10,7 @@ this speed.
 import pytest
 
 from omlx.shadow_prefill import (
+    DEFAULT_BUDGET_WINDOW_S,
     PublishMode,
     ShadowBudget,
     ShadowCounters,
@@ -198,19 +199,50 @@ class TestReplenishingBudget:
         # And it is a budget that actually fired, not one that granted nothing.
         assert budget.share(now=end) > 0.5 * (budget.pct / 100.0)
 
-    def test_idle_windows_discharge_the_carried_debt(self):
-        """Skipping more than one window clears the overshoot.
+    def test_a_gap_does_not_discharge_the_carried_debt(self):
+        """Skipping windows does not clear the overshoot.
 
-        The carry exists to delay the next slice. A job that ran in none of
-        the intervening windows has already been late, so there is nothing
-        left to charge it for.
+        The gap between two `allows` calls cannot tell "the job had nothing
+        to do" from "the foreground was busy for a minute", and the second is
+        the case the budget exists for. Discharging on the gap meant any busy
+        period longer than two windows wiped the debt, so the cap stopped
+        holding on exactly the sessions it was written for. The debt is still
+        capped at one allowance, so the delay it can impose is still one
+        window however long the gap was.
         """
         budget = self._budget()
         assert budget.allows(now=0.0)
-        budget.note_service(6.0)
-        assert budget.allows(now=30.0)      # three windows later, nothing carried
-        assert budget.window_service_s == 0.0
+        budget.note_service(6.0)            # 5 s over a 1 s allowance
+        assert not budget.allows(now=30.0)  # three windows later, still owed
+        assert budget.window_service_s == pytest.approx(1.0)
         assert budget.windows == 4
+        assert budget.allows(now=40.0)      # and never more than one window
+
+    def test_a_part_spent_window_is_not_a_lockout(self):
+        """A window that opens in debt but still grants service is not a
+        lockout. Counting it as one reported 500 lockouts across 667 windows
+        on a sweep where no service was ever withheld."""
+        budget = self._budget()                 # 1 s allowance, 10 s window
+        assert budget.allows(now=0.0)
+        budget.note_service(1.5)                # half an allowance of debt
+        assert budget.allows(now=10.0)          # 0.5 s still available
+        assert budget.locked_out_windows == 0
+
+    def test_a_fully_spent_window_is_a_lockout(self):
+        budget = self._budget()
+        assert budget.allows(now=0.0)
+        budget.note_service(2.5)                # a full allowance of debt
+        assert not budget.allows(now=10.0)
+        assert budget.locked_out_windows == 1
+
+    def test_a_non_positive_window_is_corrected_not_interpreted(self):
+        """Nothing writes this field today, so a bad value would arrive by
+        mistake. Left alone it published a zero allowance beside a non-zero
+        service share, which is telemetry that contradicts itself."""
+        budget = ShadowBudget(pct=10.0, window_s=-5.0, wall_start_s=0.0,
+                              window_start_s=0.0)
+        assert budget.window_s == DEFAULT_BUDGET_WINDOW_S
+        assert budget.allowance_s > 0
 
     def test_as_dict_reports_the_service_that_was_actually_noted(self):
         """The reported share, windows, lockouts and overshoot match the run.

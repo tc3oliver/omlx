@@ -273,6 +273,7 @@ class AnthropicUsage(BaseModel):
     foreground_route_cached_tokens: int | None = None
     foreground_route_threshold_tokens: int | None = None
     foreground_route_specprefill_enabled: bool | None = None
+    foreground_route_draft_model: bool | None = None
 
 
 class MessagesResponse(BaseModel):
