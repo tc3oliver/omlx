@@ -467,6 +467,8 @@ class Usage(BaseUsage):
     shadow_budget_windows: Optional[int] = None
     shadow_budget_locked_out_windows: Optional[int] = None
     shadow_budget_overshoot_s: Optional[float] = None
+    shadow_budget_shared: Optional[bool] = None
+    shadow_budget_owners: Optional[int] = None
     shadow_idle_wall_s: Optional[float] = None
     shadow_idle_service_share: Optional[float] = None
     foreground_route: Optional[str] = None

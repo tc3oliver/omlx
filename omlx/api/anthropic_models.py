@@ -266,6 +266,8 @@ class AnthropicUsage(BaseModel):
     shadow_budget_windows: int | None = None
     shadow_budget_locked_out_windows: int | None = None
     shadow_budget_overshoot_s: float | None = None
+    shadow_budget_shared: bool | None = None
+    shadow_budget_owners: int | None = None
     shadow_idle_wall_s: float | None = None
     shadow_idle_service_share: float | None = None
     foreground_route: str | None = None
