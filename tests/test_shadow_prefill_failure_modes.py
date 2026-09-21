@@ -126,6 +126,13 @@ def _cleanup_spy(scheduler, rid: str = RID):
     scheduler.requests[rid] = MagicMock(name="live-shadow-request")
     scheduler._prefix_cache_prepared.add(rid)
     tracker = MagicMock()
+    # The spy exists to watch `remove`. Left as a bare MagicMock its
+    # `any_active` returns a truthy Mock, which the scheduler reads as "some
+    # other engine is prefilling" — so every predicate that consults the
+    # process-global tracker silently answers the opposite of what the test
+    # set up.
+    tracker.any_active.return_value = False
+    tracker.recently_active.return_value = False
     with ExitStack() as stack:
         release = stack.enter_context(
             patch.object(scheduler, "_release_paged_cache_for_request")

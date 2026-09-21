@@ -95,6 +95,7 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "shadow_prefill_enabled",
     "shadow_prefill_budget_pct",
     "shadow_prefill_publish_mode",
+    "shadow_prefill_slice_tokens",
     "index_cache_freq",
 )
 

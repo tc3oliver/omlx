@@ -1688,6 +1688,21 @@ class SchedulerConfig:
     # when the whole target completes.
     shadow_prefill_publish_mode: str = "progressive"
 
+    # The process-global recovery budget, created by EnginePool before any
+    # engine loads and reaching every Scheduler through the same shallow-copy
+    # path `hot_cache_budget` uses: a scalar on this config is snapshotted per
+    # engine, an object is shared. That difference is the whole of the fix —
+    # a per-scheduler budget let M loaded engines grant M times the configured
+    # share of one accelerator.
+    shadow_budget: Any | None = None
+
+    # The aggregate ceiling, as a percentage of process wall time, across
+    # every engine sharing the accelerator. Server-level rather than
+    # per-model: the pool rewrites the per-model knobs on this same config
+    # before every load, so a cap read from one of them would be whichever
+    # model happened to load last.
+    shadow_prefill_global_budget_pct: float = 0.0
+
     # Tokens per recovery *execution* slice, which is deliberately not the
     # publication grain. 0 leaves recovery on the ordinary prefill step size,
     # which is what made the worst foreground wait a whole cache block.
@@ -2131,17 +2146,31 @@ class Scheduler:
             == "terminal"
             else PublishMode.PROGRESSIVE
         )
-        self._shadow_budget = ShadowBudget(
-            pct=float(getattr(self.config, "shadow_prefill_budget_pct", 0.0) or 0.0),
-            window_s=float(
-                getattr(
-                    self.config,
-                    "shadow_prefill_budget_window_s",
-                    DEFAULT_BUDGET_WINDOW_S,
-                )
-                or DEFAULT_BUDGET_WINDOW_S
-            ),
-        )
+        # The budget is adopted when the pool supplied one and created
+        # privately when it did not. A bare Scheduler — tests, embedded use —
+        # has no pool and therefore no peers to share an accelerator with, so
+        # a private budget is the correct reading of the same invariant rather
+        # than a degraded one.
+        self._shadow_owner_key: str = f"shadow:{_model_label}:{id(self):x}"
+        shared_budget = getattr(self.config, "shadow_budget", None)
+        if isinstance(shared_budget, ShadowBudget):
+            self._shadow_budget = shared_budget
+            self._shadow_budget.register(self._shadow_owner_key)
+        else:
+            self._shadow_budget = ShadowBudget(
+                pct=float(
+                    getattr(self.config, "shadow_prefill_budget_pct", 0.0) or 0.0
+                ),
+                window_s=float(
+                    getattr(
+                        self.config,
+                        "shadow_prefill_budget_window_s",
+                        DEFAULT_BUDGET_WINDOW_S,
+                    )
+                    or DEFAULT_BUDGET_WINDOW_S
+                ),
+            )
+            self._shadow_budget.register(self._shadow_owner_key)
         self._shadow_counters = ShadowCounters()
         # Wall time a live recovery job was offered, i.e. the engine was idle
         # at both ends of a step interval. The denominator for the share that
@@ -10301,7 +10330,15 @@ class Scheduler:
         job = self._shadow_job
         if job is None or job.cancelled or job.done:
             return False
-        return self._shadow_budget.allows()
+        if not self._shadow_budget.allows():
+            return False
+        # Another engine working is the same kind of wait as a spent window,
+        # and gets the same treatment. Holding the predicate true through it
+        # meant a job blocked behind a peer's recovery stepped this engine
+        # twenty times a second for as long as the peer held its allowance —
+        # which, with a job that waits minutes between slices, is most of the
+        # time. The loop re-reads this within 50 ms either way.
+        return not (self._shadow_foreign_engine_busy() or self._shadow_claim_blocked())
 
     def has_pending_route_preflight_cleanup(self) -> bool:
         """Return whether finished-request memory is still being reclaimed.
@@ -13399,17 +13436,27 @@ class Scheduler:
         prefill tracker with it, because a recovery chunk is a prefill and a
         foreign prefill is what it would collide with.
 
-        The job's own request id is excluded from the prefill half: a job
-        between chunks still holds its entry, and a job that stood down for
-        itself would never run at all.
+        Every recovery entry is excluded from the prefill half, not just this
+        scheduler's own. A job holds its tracker entry from its first chunk
+        until it parks, finishes or is dropped — across every gap in between,
+        including the minutes it spends waiting for an allowance — so reading
+        a foreign recovery job as foreground made one engine stand down for
+        another's *waiting*, indefinitely and invisibly. Recovery excluding
+        recovery is not a loss of mutual exclusion: that is the budget's
+        claim, taken before a slice starts rather than inferred afterwards
+        from a side effect of chunking.
         """
         if self._others_decoding():
             return True
-        job = self._shadow_job
-        mine = (self._shadow_request_id(job),) if job is not None else ()
         with suppress(Exception):
-            if get_prefill_tracker().any_active(mine):
+            if get_prefill_tracker().any_active(exclude_prefix="shadow:"):
                 return True
+        return False
+
+    def _shadow_claim_blocked(self) -> bool:
+        """Whether another engine currently holds the recovery claim."""
+        with suppress(Exception):
+            return self._shadow_budget.claim_held_by_other(self._shadow_owner_key)
         return False
 
     def _shadow_slice_cap(self, request: Any, n: int) -> int:
@@ -13457,7 +13504,9 @@ class Scheduler:
             specprefill_active=self._specprefill_rope_installed(),
             inbound_requests=self._shadow_inbound_count(),
             consecutive_idle_steps=self._consecutive_idle_steps,
-            foreign_engine_busy=self._shadow_foreign_engine_busy(),
+            foreign_engine_busy=(
+                self._shadow_foreign_engine_busy() or self._shadow_claim_blocked()
+            ),
         )
 
     def _shadow_begin_state(self, job: ShadowJob) -> Any:
@@ -13520,6 +13569,15 @@ class Scheduler:
         wall cost, which for an experiment about fitting inside a budget is
         the one number that has to be right.
         """
+        owner = self._shadow_owner_key
+        # Before the state build, not after the first chunk. The interval
+        # between those two is the one where this engine has removed its old
+        # tracker entry and not yet written a new one, so a peer checking in
+        # it sees a process with no recovery running and starts a slice of its
+        # own. The claim is the only thing either engine can see during a
+        # slice, because a slice is otherwise opaque from outside.
+        if not self._shadow_budget.try_claim(owner):
+            return False
         started = time.perf_counter()
         before = self._shadow_job
         tokens_before = before.processed_tokens if before is not None else None
@@ -13530,6 +13588,7 @@ class Scheduler:
             elapsed = time.perf_counter() - started
             self._shadow_budget.note_service(elapsed)
             self._shadow_counters.service_s += elapsed
+            self._shadow_budget.release_claim(owner)
             self._shadow_trace_slice(
                 started, elapsed, tokens_before, committed_before
             )
@@ -14069,8 +14128,12 @@ class Scheduler:
             or self._pending_reclaim_request
             or self._shadow_inbound_count()
             # A chunk this scheduler declined to start because another engine
-            # was working is waiting for a reason, and the reason ends.
+            # was working is waiting for a reason, and the reason ends. That
+            # is true of a foreign foreground request and of a foreign
+            # recovery slice alike, so neither counts against the stall
+            # deadline.
             or self._shadow_foreign_engine_busy()
+            or self._shadow_claim_blocked()
         )
 
     def _shadow_note_step(self, did_foreground_work: bool) -> None:
@@ -14547,7 +14610,13 @@ class Scheduler:
         # own wall clock, its window, the counters and the idle denominator
         # all survive an engine switch, and the two service shares then splice
         # two runs together with nothing on the wire to say so.
-        self._shadow_budget.reset()
+        # Local telemetry only. A shared budget belongs to every engine in the
+        # pool, and discarding the service they have already spent — mid
+        # window, with the carried overshoot — would lift their ceiling every
+        # time any one engine reset. Under memory pressure the pool unloads
+        # and reloads repeatedly, so that would be most cycles.
+        if not self._shadow_budget.shared:
+            self._shadow_budget.reset()
         self._shadow_counters = ShadowCounters()
         self._shadow_idle_wall_s = 0.0
         self._shadow_last_step_s = None
@@ -14702,6 +14771,12 @@ class Scheduler:
         paged SSD cache files are NOT cleared to allow reuse on reload.
         """
         self.cancel_shadow_work("shutdown")
+        # Deregister rather than reset: the share this engine was using goes
+        # back, and everything the remaining owners have spent stays spent.
+        # The carried overshoot stays on the budget too, or unloading would be
+        # a way to discharge a debt.
+        with suppress(Exception):
+            self._shadow_budget.deregister(self._shadow_owner_key)
         teardown = getattr(self, "_engine_teardown", None)
         _mtp_priming.clear_owned(getattr(self, "model", None))
         logger.info("Scheduler shutdown initiated...")

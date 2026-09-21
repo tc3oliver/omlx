@@ -33,6 +33,7 @@ one session would recompute the same prefix twice and race to publish it.
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -138,12 +139,85 @@ class ShadowBudget:
         if self.window_s <= 0:
             self.window_s = DEFAULT_BUDGET_WINDOW_S
 
+    # True when this object is the process-global budget the engine pool
+    # created and every scheduler adopted. A shared budget must never be
+    # reset by one of its owners: see `reset`.
+    shared: bool = False
+    # Owner keys currently registered. Registration grants nothing — it
+    # exists so a departing engine can deregister, and so telemetry can say
+    # how many engines a share is being divided between.
+    owners: set[str] = field(default_factory=set)
+    # The single execution claim. A recovery slice is uninterruptible and
+    # invisible from outside while it runs, so "is anyone recovering right
+    # now" cannot be answered by watching side effects; it is answered here,
+    # before the work starts.
+    claim_key: str | None = None
+    claim_at_s: float = 0.0
+    # A holder that dies mid-slice would otherwise hold the claim forever.
+    # Generous, because a legitimate slice is seconds.
+    claim_ttl_s: float = 120.0
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
+
     @property
     def allowance_s(self) -> float:
         """Seconds of service granted at the start of each window."""
         if self.pct <= 0:
             return 0.0
         return (self.pct / 100.0) * self.window_s
+
+    # -- ownership ------------------------------------------------------
+    # Registration is deliberately inert. An engine that loads, unloads and
+    # loads again must not find a fresh window waiting for it, or unloading
+    # becomes a way to discharge a debt — and under memory pressure the pool
+    # unloads and reloads on every eviction cycle.
+
+    def register(self, owner: str) -> None:
+        with self._lock:
+            self.owners.add(owner)
+
+    def deregister(self, owner: str) -> None:
+        with self._lock:
+            self.owners.discard(owner)
+            if self.claim_key == owner:
+                self.claim_key = None
+
+    def owner_count(self) -> int:
+        with self._lock:
+            return len(self.owners)
+
+    # -- the execution claim --------------------------------------------
+
+    def try_claim(self, owner: str, now: float | None = None) -> bool:
+        """Take the process-wide right to execute a recovery slice.
+
+        Acquired before the state build rather than after the first chunk,
+        because the gap between those two is exactly the window in which a
+        second engine sees an idle process and starts a slice of its own.
+        """
+        now = now if now is not None else time.perf_counter()
+        with self._lock:
+            held = self.claim_key
+            if held is not None and held != owner:
+                if now - self.claim_at_s < self.claim_ttl_s:
+                    return False
+            self.claim_key = owner
+            self.claim_at_s = now
+            return True
+
+    def release_claim(self, owner: str) -> None:
+        with self._lock:
+            if self.claim_key == owner:
+                self.claim_key = None
+
+    def claim_held_by_other(self, owner: str, now: float | None = None) -> bool:
+        now = now if now is not None else time.perf_counter()
+        with self._lock:
+            held = self.claim_key
+            if held is None or held == owner:
+                return False
+            return (now - self.claim_at_s) < self.claim_ttl_s
 
     def elapsed_s(self, now: float | None = None) -> float:
         return max(0.0, (now if now is not None else time.perf_counter()) - self.wall_start_s)
@@ -155,7 +229,10 @@ class ShadowBudget:
 
     def roll(self, now: float | None = None) -> None:
         """Advance to the current window, carrying at most one allowance of debt."""
-        now = now if now is not None else time.perf_counter()
+        with self._lock:
+            self._roll_locked(now if now is not None else time.perf_counter())
+
+    def _roll_locked(self, now: float) -> None:
         elapsed = now - self.window_start_s
         if elapsed < self.window_s:
             return
@@ -180,31 +257,69 @@ class ShadowBudget:
         self.windows += skipped
 
     def allows(self, now: float | None = None) -> bool:
+        """Whether the current window still has allowance left.
+
+        The roll and the comparison are one critical section. Split, two
+        engines can both clear the test on allowance only one of them has —
+        and the charge for a slice necessarily lands after the grant, so
+        nothing downstream would catch it.
+        """
         if self.pct <= 0:
             return False
-        self.roll(now)
-        return self.window_service_s < self.allowance_s
+        with self._lock:
+            self._roll_locked(now if now is not None else time.perf_counter())
+            return self.window_service_s < self.allowance_s
 
     def note_service(self, seconds: float) -> None:
+        """Charge service, globally.
+
+        Three read-modify-writes that are not atomic at statement
+        granularity. A lost update here is always an *undercount*, which
+        grants more recovery than the cap allows — the one direction that
+        matters.
+
+        The overshoot this accrues belongs to the budget rather than to the
+        owner that caused it. Per-owner debt would let the aggregate overrun
+        scale with the number of engines, which is the property this object
+        exists to remove.
+        """
         seconds = max(0.0, seconds)
-        self.service_s += seconds
-        before = self.window_service_s
-        self.window_service_s += seconds
-        allowance = self.allowance_s
-        if self.window_service_s > allowance:
-            self.overshoot_s += self.window_service_s - max(before, allowance)
+        with self._lock:
+            self.service_s += seconds
+            before = self.window_service_s
+            self.window_service_s += seconds
+            allowance = self.allowance_s
+            if self.window_service_s > allowance:
+                self.overshoot_s += self.window_service_s - max(before, allowance)
 
     def reset(self, now: float | None = None) -> None:
+        """Start the accounting over. Never valid on a shared budget.
+
+        One engine resetting a budget its peers are charging against would
+        forgive their spent allowance mid-window, erase the carried overshoot
+        and splice their telemetry onto a new clock. `Scheduler.reset` checks
+        `shared` before calling this; the guard here is the backstop.
+        """
+        if self.shared:
+            raise RuntimeError(
+                "refusing to reset a shared recovery budget: one owner cannot "
+                "discard the service every other owner has already spent"
+            )
         now = now if now is not None else time.perf_counter()
-        self.service_s = 0.0
-        self.wall_start_s = now
-        self.window_start_s = now
-        self.window_service_s = 0.0
-        self.windows = 1
-        self.locked_out_windows = 0
-        self.overshoot_s = 0.0
+        with self._lock:
+            self.service_s = 0.0
+            self.wall_start_s = now
+            self.window_start_s = now
+            self.window_service_s = 0.0
+            self.windows = 1
+            self.locked_out_windows = 0
+            self.overshoot_s = 0.0
 
     def as_dict(self, now: float | None = None) -> dict:
+        with self._lock:
+            return self._as_dict_locked(now)
+
+    def _as_dict_locked(self, now: float | None) -> dict:
         return {
             "budget_pct": self.pct,
             "budget_window_s": self.window_s,
@@ -214,6 +329,8 @@ class ShadowBudget:
             "budget_windows": self.windows,
             "budget_locked_out_windows": self.locked_out_windows,
             "budget_overshoot_s": round(self.overshoot_s, 6),
+            "budget_shared": self.shared,
+            "budget_owners": len(self.owners),
         }
 
 

@@ -134,21 +134,35 @@ class TestAnotherEnginesPrefillWithdrawsTheChunk:
         get_prefill_tracker().update(rid, 256, 768, "this-model")
         assert scheduler._shadow_runnable()
 
-    def test_a_foreign_prefill_keeps_the_loop_awake(self):
+    def test_a_foreign_prefill_parks_the_loop_and_keeps_the_job(self):
         """Standing down for another engine is waiting, not finishing.
 
-        The loop has to keep the job so the chunk can run when the other
-        engine is done, and the stall deadline must not count it: there is a
-        reason, and the reason ends.
+        Waiting behind a peer is the same kind of wait as a spent window and
+        gets the same treatment: the loop parks rather than stepping twenty
+        times a second for a job that cannot run, and the job survives so the
+        chunk can run once the peer is done. The stall deadline must not count
+        it either — there is a reason, and the reason ends.
         """
         scheduler = _make_scheduler()
         scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
-        get_prefill_tracker().update("other-request", 100, 8000, "another-model")
         assert scheduler.has_requests()
+
+        get_prefill_tracker().update("other-request", 100, 8000, "another-model")
+        assert not scheduler.has_requests()
+
+        # Drive the loop's own shape: it re-reads the predicate every step
+        # interval, so a parked job costs polls rather than steps.
+        steps = 0
         for _ in range(50):
-            scheduler.step()
+            if scheduler.has_requests():
+                scheduler.step()
+                steps += 1
+        assert steps == 0
         assert scheduler._shadow_job is not None
         assert scheduler._shadow_blocked_idle_steps == 0
+
+        get_prefill_tracker().remove("other-request")
+        assert scheduler.has_requests()
 
 
 class TestAnyActive:

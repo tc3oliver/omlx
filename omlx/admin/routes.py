@@ -624,6 +624,8 @@ class GlobalSettingsRequest(BaseModel):
     chunked_prefill: bool | None = None
     prefill_priority: str | None = None  # "context" | "speed"
     decode_fairness: bool | None = None
+    # Aggregate ceiling on background recovery across every engine, percent.
+    shadow_prefill_global_budget_pct: float | None = None
 
     # Cache settings
     cache_enabled: bool | None = None
@@ -4607,6 +4609,9 @@ def _global_settings_response(global_settings):
             "chunked_prefill": global_settings.scheduler.chunked_prefill,
             "prefill_priority": global_settings.scheduler.prefill_priority,
             "decode_fairness": global_settings.scheduler.decode_fairness,
+            "shadow_prefill_global_budget_pct": (
+                global_settings.scheduler.shadow_prefill_global_budget_pct
+            ),
         },
         "cache": {
             "enabled": global_settings.cache.enabled,
@@ -5107,6 +5112,26 @@ async def update_global_settings(
         logger.info(
             f"Decode fairness {'enabled' if enabled else 'disabled'}"
         )
+
+    # Aggregate recovery ceiling (Live). One object serves every engine, so
+    # unlike the per-scheduler settings above this reaches them all by being
+    # updated in place — and updating rather than replacing is what stops a
+    # settings change handing every engine a fresh window and a clean debt.
+    if request.shadow_prefill_global_budget_pct is not None:
+        pct = max(0.0, min(100.0, float(request.shadow_prefill_global_budget_pct)))
+        global_settings.scheduler.shadow_prefill_global_budget_pct = pct
+        from ..server import _server_state
+
+        pool = _server_state.engine_pool
+        if pool is not None:
+            pool_config = getattr(pool, "_scheduler_config", None)
+            if pool_config is not None:
+                pool_config.shadow_prefill_global_budget_pct = pct
+            configure = getattr(pool, "configure_shadow_budget", None)
+            if callable(configure):
+                configure()
+        runtime_applied.append("shadow_prefill_global_budget_pct")
+        logger.info(f"Aggregate recovery budget set to {pct:.1f}%")
 
     if request.hot_cache_max_size is not None:
         try:

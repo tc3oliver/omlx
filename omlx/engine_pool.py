@@ -314,6 +314,7 @@ class EnginePool:
         self._failed_load_reclaim_task: asyncio.Task[None] | None = None
         self._shutting_down = False
         self.configure_hot_cache_budget()
+        self.configure_shadow_budget()
 
     def _distributed_deployment_for_entry(
         self, entry: EngineEntry
@@ -619,6 +620,47 @@ class EnginePool:
     def current_model_memory(self) -> int:
         """Current memory used by loaded models in bytes."""
         return self._current_model_memory
+
+    def configure_shadow_budget(self) -> None:
+        """Ensure every scheduler in the pool shares one recovery budget.
+
+        The same ownership shape as `configure_hot_cache_budget`, for the same
+        reason: a scalar on the shared scheduler config is snapshotted into
+        each engine's own copy, an object is not. Background recovery rations
+        an accelerator, and every engine in this pool has exactly one between
+        them, so the ceiling has to be one object rather than one per engine.
+
+        The object is created even at a zero percentage. A pooled scheduler
+        must adopt it either way — otherwise it falls back to a private budget
+        built from the per-model percentage, which is the arrangement that
+        granted M engines M times the cap.
+        """
+        from .shadow_prefill import DEFAULT_BUDGET_WINDOW_S, ShadowBudget
+
+        pct = float(
+            getattr(self._scheduler_config, "shadow_prefill_global_budget_pct", 0.0)
+            or 0.0
+        )
+        window_s = float(
+            getattr(
+                self._scheduler_config,
+                "shadow_prefill_budget_window_s",
+                DEFAULT_BUDGET_WINDOW_S,
+            )
+            or DEFAULT_BUDGET_WINDOW_S
+        )
+        current = getattr(self._scheduler_config, "shadow_budget", None)
+        if isinstance(current, ShadowBudget):
+            # Keep the object, and with it the window clock, the spent
+            # allowance and the carried overshoot. Replacing it on a settings
+            # change would hand every engine a fresh window, which is the
+            # thing an unload/reload cycle must not be able to buy either.
+            current.pct = pct
+            current.window_s = window_s if window_s > 0 else DEFAULT_BUDGET_WINDOW_S
+            return
+        self._scheduler_config.shadow_budget = ShadowBudget(
+            pct=pct, window_s=window_s, shared=True
+        )
 
     def configure_hot_cache_budget(self) -> None:
         """Ensure loaded schedulers share one process-wide hot cache budget."""
