@@ -62,6 +62,10 @@ def _sparse_request(prompt_tokens: int, rid: str = "r1", scheduler=None):
     return request
 
 
+def _raise_on_call(*_args, **_kwargs):
+    raise RuntimeError("begin_state failed")
+
+
 class TestCandidateAdmission:
     def test_a_sparse_request_queues_a_shadow_job(self):
         scheduler = _make_scheduler()
@@ -413,6 +417,84 @@ class TestFinishedJobStopsRunning:
         assert not scheduler._shadow_runnable()
         scheduler.note_shadow_candidate(_sparse_request(2000, scheduler=scheduler))
         assert scheduler._shadow_runnable()
+
+
+class TestJobSurvivesATurnWithNothingNew:
+    """A turn that adds no new whole block must not destroy the job.
+
+    `extend` refuses a target that did not move, and reading that refusal as
+    "not an append" cost the job its committed prefix, the canonical prefix
+    it reports, and the append path every later turn would have taken. With
+    a 4,096-token block and turns of a few hundred tokens that is most turns.
+    """
+
+    def test_a_turn_below_the_next_boundary_keeps_the_job(self):
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        job = scheduler._shadow_job
+        job.note_published(768)
+        scheduler.note_shadow_candidate(_sparse_request(1010, scheduler=scheduler))
+        assert scheduler._shadow_job is job
+        assert scheduler._shadow_job.committed_tokens == 768
+
+    def test_a_turn_past_the_next_boundary_still_extends(self):
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        job = scheduler._shadow_job
+        scheduler.note_shadow_candidate(_sparse_request(1400, scheduler=scheduler))
+        assert scheduler._shadow_job is job
+        assert scheduler._shadow_job.target_tokens == 1281
+
+    def test_a_rewritten_history_still_replaces_the_job(self):
+        """The no-op path must not swallow a prompt that is not an append."""
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        job = scheduler._shadow_job
+        rewritten = _sparse_request(1000, scheduler=scheduler)
+        rewritten.prompt_token_ids = [9] + list(range(1, 1000))
+        scheduler.note_shadow_candidate(rewritten)
+        assert scheduler._shadow_job is not job
+
+
+class TestParking:
+    """A job with nothing to do yet is parked, not destroyed."""
+
+    def test_a_parked_job_is_not_runnable_and_keeps_its_prefix(self):
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        job = scheduler._shadow_job
+        job.note_published(768)
+        scheduler._shadow_park_job(job, "nothing_to_do")
+        scheduler._shadow_note_step(did_foreground_work=False)
+        scheduler._shadow_note_step(did_foreground_work=False)
+        assert scheduler._shadow_job is job
+        assert job.committed_tokens == 768
+        assert not scheduler._shadow_runnable()
+
+    def test_an_append_wakes_a_parked_job(self):
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        job = scheduler._shadow_job
+        scheduler._shadow_park_job(job, "nothing_to_do")
+        scheduler.note_shadow_candidate(_sparse_request(1400, scheduler=scheduler))
+        scheduler._shadow_note_step(did_foreground_work=False)
+        scheduler._shadow_note_step(did_foreground_work=False)
+        assert scheduler._shadow_job is job
+        assert scheduler._shadow_runnable()
+
+
+class TestTheWholeStepIsCharged:
+    """Restoring and publishing hold the engine thread exactly as the forward
+    does, so a budget that charged only the forward reported a lower bound on
+    the recovery's real wall cost rather than a measurement of it."""
+
+    def test_a_step_that_never_reaches_the_model_still_costs_budget(self):
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        scheduler._shadow_begin_state = _raise_on_call
+        assert not scheduler._shadow_step()
+        assert scheduler._shadow_counters.service_s > 0
+        assert scheduler._shadow_budget.service_s > 0
 
 
 class TestIdleWallAccounting:

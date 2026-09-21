@@ -13140,6 +13140,26 @@ class Scheduler:
         )
 
         job = self._shadow_job
+        if (
+            job is not None
+            and not job.cancelled
+            and len(tokens) == job.target_tokens
+            and tokens == job.tokens[: len(tokens)]
+        ):
+            # The turn grew the session but not past the next block boundary,
+            # so there is nothing new that could be published and the live
+            # job already covers everything that can be. `extend` refuses a
+            # target that did not move, and the old code read that refusal as
+            # "not an append" and destroyed the job — losing its committed
+            # prefix, its reported canonical prefix, and the append path every
+            # later turn would have taken.
+            logger.debug(
+                "Shadow: turn adds no new publishable block, keeping the job "
+                "at %d tokens (committed %d)",
+                job.target_tokens,
+                job.committed_tokens,
+            )
+            return
         if job is not None and not job.cancelled and job.extend(tokens):
             logger.debug(
                 "Shadow: extended job to %d tokens (committed %d)",
@@ -13333,12 +13353,28 @@ class Scheduler:
         return state
 
     def _shadow_step(self) -> bool:
-        """Advance the shadow by at most one chunk. Returns True if it ran.
+        """Advance the shadow by one chunk, charging the whole step.
 
-        One chunk per step, the same grain the foreground chunked prefill uses,
-        because a chunk cannot be interrupted once it is handed to the model
-        and the budget can only be enforced between chunks.
+        The timing wraps everything, not just the model forward. Restoring
+        the published prefix, extracting and storing the new boundary and
+        reading it back all run on the engine thread and all delay an
+        arriving request exactly as the forward does. Charging only the
+        forward made the reported share a lower bound on the recovery's real
+        wall cost, which for an experiment about fitting inside a budget is
+        the one number that has to be right.
         """
+        started = time.perf_counter()
+        try:
+            return self._shadow_step_inner()
+        finally:
+            elapsed = time.perf_counter() - started
+            self._shadow_budget.note_service(elapsed)
+            self._shadow_counters.service_s += elapsed
+
+    def _shadow_step_inner(self) -> bool:
+        """One chunk, the same grain the foreground chunked prefill uses,
+        because a chunk cannot be interrupted once it is handed to the model
+        and the budget can only be enforced between chunks."""
         job = self._shadow_job
         if job is None:
             return False
@@ -13351,12 +13387,17 @@ class Scheduler:
                 self._shadow_drop_job("start_failed")
                 return False
             if job.prefill_state is None:
-                self._shadow_drop_job("nothing_to_do")
+                # Nothing to re-read: the published prefix already covers
+                # every whole block of the target. That is a job with nothing
+                # to do *yet*, not a job to destroy — destroying it forfeits
+                # the committed prefix it reports and the append path a later
+                # turn would have taken, so the next turn starts a new job and
+                # pays a full prefix reconstruct to learn what this one knew.
+                self._shadow_park_job(job, "nothing_to_do")
                 return False
             self._shadow_counters.resumed_steps += 1
 
         state = job.prefill_state
-        started = time.perf_counter()
         try:
             done = self._step_prefill_chunk(state)
         except _PrefillEvictionNeeded:
@@ -13379,10 +13420,6 @@ class Scheduler:
             Scheduler._clear_cache(self)
             self._shadow_drop_job("chunk_failed")
             return False
-        finally:
-            elapsed = time.perf_counter() - started
-            self._shadow_budget.note_service(elapsed)
-            self._shadow_counters.service_s += elapsed
 
         self._shadow_counters.chunks += 1
         self._shadow_counters.scheduled_steps += 1
@@ -13400,6 +13437,14 @@ class Scheduler:
                 "Shadow: job extended to %d during a chunk; rebuilding state",
                 job.target_tokens,
             )
+            # Publish first. The chunk that just ran may be sitting exactly on
+            # a boundary, and that boundary is valid state for a prefix the
+            # extended job still has — `extend` verified the append. Retiring
+            # the state before publishing threw the block away and made the
+            # next window recompute it.
+            boundary = job.publishable_boundary()
+            if boundary:
+                self._shadow_publish(job, boundary, state)
             job.prefill_state = None
             return True
 
@@ -13411,6 +13456,31 @@ class Scheduler:
             job.note_reached_target()
             self._shadow_finish(job, state)
         return True
+
+    def _shadow_park_job(self, job: ShadowJob, reason: str) -> None:
+        """Retire a job's work without retiring the job.
+
+        The job stops being runnable — `done` is what both `_shadow_runnable`
+        and `_has_shadow_work` read — and keeps its committed prefix, its
+        session key and its identity, so a later turn extends it rather than
+        starting over. `extend` clears `reached_target`, which is what makes
+        the job runnable again.
+        """
+        logger.debug(
+            "Shadow: parking job (%s) at %d/%d tokens, %d committed",
+            reason,
+            job.processed_tokens,
+            job.target_tokens,
+            job.committed_tokens,
+        )
+        job.note_reached_target()
+        job.prefill_state = None
+        rid = self._shadow_request_id(job)
+        self._drop_boundary_snapshots_for_request(rid)
+        self.requests.pop(rid, None)
+        self._prefix_cache_prepared.discard(rid)
+        get_prefill_tracker().remove(rid)
+        self._release_paged_cache_for_request(rid)
 
     def _shadow_note_yield(self, job: ShadowJob, reason: str) -> None:
         """Count a chunk that did not run, and give up after too many."""
@@ -13697,8 +13767,15 @@ class Scheduler:
         self.requests.pop(rid, None)
         self._prefix_cache_prepared.discard(rid)
         get_prefill_tracker().remove(rid)
-        # A finished job published its last boundary with retain_request_entry
-        # false, so its blocks are already released and its entry dropped.
+        # The last publish retained the request entry — `job.done` is still
+        # false at that point, because `note_reached_target` runs after the
+        # publish — so the entry and its block references are still held here
+        # and releasing them is this method's job. Without it every restart
+        # of the same request id overwrites the block table and orphans the
+        # references the previous one acquired: those blocks can never be
+        # decremented, are never evictable, and fill the paged cache until
+        # the memory throttle starts refusing the recovery chunks outright.
+        self._release_paged_cache_for_request(rid)
         # The job itself stays so a later turn can extend it rather than
         # restart it from nothing.
 
@@ -14064,12 +14141,17 @@ class Scheduler:
             self._shadow_note_step(bool(output.has_work))
             if self._shadow_runnable():
                 self._shadow_counters.runnable_steps += 1
-                if self._shadow_step():
+                ran = self._shadow_step()
+                # Reset on a yield too. The two-idle-step rule exists to leave
+                # a step in which an arriving request can announce itself, and
+                # a yield that did not reset it re-entered the shadow on the
+                # very next step — up to eight times in a row, with no such
+                # window between them.
+                self._consecutive_idle_steps = 0
+                if ran:
+                    # A shadow chunk is work, so the engine loop keeps
+                    # stepping rather than sleeping between chunks.
                     output.has_work = True
-                    # A shadow chunk is work, so the engine loop keeps stepping
-                    # rather than sleeping between chunks — but it resets the
-                    # idle run, so the next chunk waits for its own window.
-                    self._consecutive_idle_steps = 0
             elif self._shadow_job is not None and not self._shadow_job.cancelled:
                 # Distinguish "no service because the budget is spent" from
                 # "no service because the engine was never idle".
