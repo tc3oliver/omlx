@@ -83,6 +83,7 @@ from .shadow_prefill import (
     ShadowJob,
     canonical_debt,
     safe_publish_boundary,
+    shadow_slice_cap,
     shadow_is_runnable,
 )
 from .speculative.processing_sampler import (
@@ -5678,7 +5679,7 @@ class Scheduler:
             state.tokens_processed, remaining
         )
         n = min(prefill_step_size, remaining)
-        n = self._shadow_slice_cap(state.request, n)
+        n = shadow_slice_cap(getattr(self, "config", None), state.request, n)
 
         if state.tokens_processed == 0:
             Scheduler._clear_cache(self)
@@ -13458,29 +13459,6 @@ class Scheduler:
         with suppress(Exception):
             return self._shadow_budget.claim_held_by_other(self._shadow_owner_key)
         return False
-
-    def _shadow_slice_cap(self, request: Any, n: int) -> int:
-        """Cap a recovery slice, which is not the same thing as its block.
-
-        Recovery publishes at a cache block boundary because that is the only
-        place canonical state exists for a non-sliceable layer. It does not
-        have to *compute* a whole block at a time, and the two were the same
-        number only because nothing had separated them. The one a foreground
-        request waits for is this one: a slice cannot be interrupted once it is
-        handed to the model, and at the block grain an arriving request waited
-        up to 14.4 s behind one.
-
-        Shrinking it changes nothing about publication.
-        `clamp_prefill_chunk_to_boundary` already stops a slice overshooting a
-        boundary, `should_emit_prefill_boundary` fires only on exact block
-        multiples, and `safe_publish_boundary` floors publication to them. More
-        slices reach the same boundaries; they simply leave a gap in between
-        for a request to arrive in.
-        """
-        if not getattr(request, "is_shadow", False):
-            return n
-        cap = int(getattr(self.config, "shadow_prefill_slice_tokens", 0) or 0)
-        return min(n, cap) if cap > 0 else n
 
     def _shadow_runnable(self) -> bool:
         return shadow_is_runnable(

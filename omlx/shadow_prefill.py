@@ -440,6 +440,34 @@ class ShadowJob:
         return self.reached_target or self.processed_tokens >= self.target_tokens
 
 
+def shadow_slice_cap(config: object, request: object, n: int) -> int:
+    """Cap a recovery slice, which is not the same thing as its block.
+
+    Recovery publishes at a cache block boundary because that is the only
+    place canonical state exists for a non-sliceable layer. It does not have
+    to *compute* a whole block at a time, and the two were the same number
+    only because nothing had separated them. The one a foreground request
+    waits for is this one: a slice cannot be interrupted once it is handed to
+    the model, and at the block grain an arriving request waited up to 14.4 s
+    behind one.
+
+    Shrinking it changes nothing about publication.
+    ``clamp_prefill_chunk_to_boundary`` already stops a slice overshooting a
+    boundary, ``should_emit_prefill_boundary`` fires only on exact block
+    multiples, and ``safe_publish_boundary`` floors publication to them. More
+    slices reach the same boundaries; they simply leave a gap in between for a
+    request to arrive in.
+
+    A free function rather than a method because the chunk path is driven in
+    tests with a stand-in for ``self``, and a hot path should not acquire a new
+    reason to care what it was handed.
+    """
+    if not getattr(request, "is_shadow", False):
+        return n
+    cap = int(getattr(config, "shadow_prefill_slice_tokens", 0) or 0)
+    return min(n, cap) if cap > 0 else n
+
+
 def canonical_debt(*, prompt_tokens: int, longest_committed_prefix: int) -> int:
     """The tokens a turn must recompute because no canonical state covers them."""
     return max(0, prompt_tokens - max(0, longest_committed_prefix))

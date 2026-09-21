@@ -34,6 +34,7 @@ from omlx.shadow_prefill import (
     ShadowJob,
     apply_shadow_prefill_settings,
     safe_publish_boundary,
+    shadow_slice_cap,
 )
 
 BLOCK = 4096
@@ -71,25 +72,25 @@ def _request(is_shadow: bool):
 class TestTheCapAppliesToRecoveryOnly:
     def test_a_foreground_request_keeps_the_ordinary_step_size(self):
         scheduler = _make_scheduler(shadow_prefill_slice_tokens=256)
-        assert scheduler._shadow_slice_cap(_request(False), 2048) == 2048
+        assert shadow_slice_cap(scheduler.config, _request(False), 2048) == 2048
 
     def test_a_recovery_request_is_capped(self):
         scheduler = _make_scheduler(shadow_prefill_slice_tokens=256)
-        assert scheduler._shadow_slice_cap(_request(True), 2048) == 256
+        assert shadow_slice_cap(scheduler.config, _request(True), 2048) == 256
 
     def test_zero_leaves_recovery_on_the_ordinary_step_size(self):
         """The default, and the state the 14.4 s measurement was taken in."""
         scheduler = _make_scheduler(shadow_prefill_slice_tokens=0)
-        assert scheduler._shadow_slice_cap(_request(True), 2048) == 2048
+        assert shadow_slice_cap(scheduler.config, _request(True), 2048) == 2048
 
     def test_the_cap_only_ever_lowers(self):
         scheduler = _make_scheduler(shadow_prefill_slice_tokens=8192)
-        assert scheduler._shadow_slice_cap(_request(True), 512) == 512
+        assert shadow_slice_cap(scheduler.config, _request(True), 512) == 512
 
     def test_a_request_with_no_shadow_marker_is_foreground(self):
         scheduler = _make_scheduler(shadow_prefill_slice_tokens=256)
         plain = MagicMock(spec=[])
-        assert scheduler._shadow_slice_cap(plain, 2048) == 2048
+        assert shadow_slice_cap(scheduler.config, plain, 2048) == 2048
 
 
 def _walk(slice_tokens: int, target: int, block: int = BLOCK):
