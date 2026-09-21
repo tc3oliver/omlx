@@ -20,6 +20,7 @@ import logging
 import os
 import threading
 import time
+import weakref
 from array import array
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable
@@ -13254,6 +13255,7 @@ class Scheduler:
             block_size=block,
             publish_mode=self._shadow_publish_mode(),
             serving_cache_id=serving_cache_id,
+            serving_cache_ref=weakref.ref(self.block_aware_cache),
         )
         from . import shadow_trace as _shadow_trace
 
@@ -13308,6 +13310,18 @@ class Scheduler:
             job.prefill_state = None
         self._drop_boundary_snapshots_for_request(rid)
         self._release_paged_cache_for_request(rid)
+        # That released against the *current* prefix cache. On the one drop
+        # path where the instance changed under the job — which is the path
+        # that exists because it can — the current one never issued this
+        # request id and the bound one still holds its block references. Ask
+        # the bound one too, while it is alive; a weak reference, because a
+        # replaced cache is usually being torn down and recovery must not be
+        # the reason it stays.
+        bound_ref = getattr(job, "serving_cache_ref", None)
+        bound = bound_ref() if callable(bound_ref) else None
+        if bound is not None and bound is not self.block_aware_cache:
+            with suppress(Exception):
+                bound.release_cache(rid)
         self.requests.pop(rid, None)
         self._prefix_cache_prepared.discard(rid)
         get_prefill_tracker().remove(rid)

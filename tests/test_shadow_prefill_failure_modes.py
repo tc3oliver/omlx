@@ -776,20 +776,16 @@ class TestServingCacheChangesUnderTheJob:
         # (e)
         assert scheduler.has_requests() is False
 
-    def test_the_drop_releases_against_the_new_cache_not_the_bound_one(self):
-        """Gap: the blocks the job holds in its *bound* cache are not released.
+    def test_the_drop_releases_against_the_bound_cache_as_well(self):
+        """The blocks live in the instance that served the job, not the new one.
 
-        `_shadow_drop_job` calls `_release_paged_cache_for_request`, which
-        releases against `self.block_aware_cache` — the instance that is
-        current now, which on this path is by construction not the one that
-        holds the job's block references
-        (omlx/scheduler.py:13300 -> omlx/scheduler.py:12032-12033).
-
-        This is the one fault where the drop does not fully undo the job's
-        footprint. The test pins what happens rather than what should: the
-        release is called once, on the wrong instance, and the bound instance
-        is never asked. Whether it matters depends on whether the bound
-        instance is itself being torn down, which this level cannot see.
+        `_release_paged_cache_for_request` releases against
+        `self.block_aware_cache`, the instance that is current now — which on
+        this path is by construction not the one holding this job's block
+        references. Without the second release the drop left them pinned in a
+        cache nothing would ever ask again. The job keeps a weak reference so
+        that a replaced cache which is genuinely being torn down is not kept
+        alive by the recovery job holding it.
         """
         scheduler = _make_scheduler()
         bound_cache = scheduler.block_aware_cache
@@ -802,8 +798,7 @@ class TestServingCacheChangesUnderTheJob:
         with _publish_path(scheduler):
             scheduler._shadow_publish(job, BLOCK, state)
 
-        new_cache.release_cache.assert_any_call(RID)
-        bound_cache.release_cache.assert_not_called()
+        bound_cache.release_cache.assert_any_call(RID)
         assert scheduler._shadow_job is None
 
 
