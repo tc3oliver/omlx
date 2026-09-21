@@ -776,3 +776,88 @@ class TestB4CompactionDivergence:
         assert published_job is new
         assert boundary == BLOCK
         assert new.tokens[:boundary] == self._compacted()[:BLOCK]
+
+
+class TestB7FanOutIsBoundedByHavingOneSlot:
+    """Many lineages at once, and what the single job slot does with them.
+
+    An agent session fans out: a parent, four subagents, and short-lived
+    lineages that end after a turn or two. The safety question is whether
+    recovery can multiply — N lineages buying N budgets, or a queue that grows
+    with the fan-out. The answer is structural rather than policy: there is one
+    job slot and one budget object on the scheduler, and no queue at all.
+
+    The cost of that structure is the economic result, and it belongs beside
+    the safety one rather than instead of it: a lineage that arrives evicts the
+    one before it, so under a fan-out that interleaves, no job survives long
+    enough to reach a publishable boundary and the recovered-token yield is
+    zero. That is an admission-policy signal, not a correctness failure.
+    """
+
+    def _branch(self, index: int, blocks: int = 4) -> list[int]:
+        """A lineage sharing a 2-block parent prefix and then diverging."""
+        parent = list(range(2 * BLOCK))
+        own = [1_000_000 * (index + 1) + i for i in range(blocks * BLOCK - 2 * BLOCK)]
+        return parent + own
+
+    def test_four_interleaved_lineages_hold_one_job_and_one_budget(self):
+        scheduler = _make_scheduler()
+        budget = scheduler._shadow_budget
+        branches = [self._branch(i) for i in range(4)]
+        with _lineage_spies(scheduler) as counts:
+            for _round in range(3):
+                for index, tokens in enumerate(branches):
+                    scheduler.note_shadow_candidate(
+                        _sparse_request_on(tokens, rid=f"b{index}", scheduler=scheduler)
+                    )
+                    # One slot, always: there is nowhere for a second job to go.
+                    assert scheduler._shadow_job is not None
+                    assert scheduler._shadow_budget is budget
+
+        # Twelve candidates, twelve jobs, eleven of them superseded. Nothing
+        # queued, because no queue exists to hold it.
+        assert counts.jobs_created == 12
+        assert counts.superseded_jobs == 11
+        assert counts.target_extensions == 0
+        assert scheduler._shadow_counters.publishes == 0
+
+    def test_an_evicted_lineage_takes_its_in_flight_work_with_it(self):
+        """The yield under an interleaved fan-out, stated as a number."""
+        scheduler = _make_scheduler()
+        branches = [self._branch(i) for i in range(4)]
+        recovered = 0
+        for _round in range(3):
+            for index, tokens in enumerate(branches):
+                scheduler.note_shadow_candidate(
+                    _sparse_request_on(tokens, rid=f"b{index}", scheduler=scheduler)
+                )
+                job = scheduler._shadow_job
+                # Each job gets as far as one block of dense work before the
+                # next lineage arrives, which is more than a real 4,096-token
+                # chunk would manage inside one of these gaps.
+                job.processed_tokens = BLOCK
+                recovered += BLOCK
+        assert recovered == 12 * BLOCK
+        # None of it was ever published, so none of it can ever be reused.
+        assert scheduler._shadow_counters.publishes == 0
+        assert scheduler._shadow_job.committed_tokens == 0
+
+    def test_a_lineage_that_ended_still_owns_the_slot(self):
+        """Nothing tells recovery that a session is over.
+
+        A short-lived lineage's job stays live until some other candidate
+        replaces it or it finishes its target. It is bounded — one job, one
+        token list, one set of blocks — and it is held on a prompt nobody will
+        ever send again, which is the other half of why fan-out yield is low.
+        """
+        scheduler = _make_scheduler()
+        ephemeral = self._branch(9)
+        scheduler.note_shadow_candidate(
+            _sparse_request_on(ephemeral, rid="gone", scheduler=scheduler)
+        )
+        job = scheduler._shadow_job
+        assert job is not None
+        for _ in range(50):
+            scheduler._shadow_note_step(did_foreground_work=False)
+        assert scheduler._shadow_job is job
+        assert not job.cancelled
