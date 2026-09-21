@@ -80,6 +80,18 @@ class PrefillProgressTracker:
                 )
                 self._progress[request_id] = entry
 
+    def any_active(self, exclude_ids: tuple[str, ...] = ()) -> bool:
+        """True while any request other than *exclude_ids* is in prefill.
+
+        The tracker is process-global and keyed by request id, so this is the
+        prefill half of the question ``DecodeActivityRegistry.others_decoding``
+        answers for decode: is another engine in this process using the GPU
+        right now. Entries are removed when a prefill completes, so a live
+        entry means live work.
+        """
+        with self._lock:
+            return any(rid not in exclude_ids for rid in self._progress)
+
     def remove(self, request_id: str) -> None:
         """Explicitly remove a request (e.g. on abort or finish)."""
         with self._lock:

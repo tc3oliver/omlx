@@ -961,3 +961,110 @@ class TestTheForegroundIsUnaffected:
         assert output.prefill_eviction_request is None
         assert scheduler._shadow_job is None
         assert scheduler.has_requests() is False
+
+
+class TestAShadowFailureCannotFailTheBatch:
+    """The shadow block runs after `step()`'s own try/except.
+
+    Anything escaping it leaves `step()` altogether, and the engine loop
+    answers an escaped exception by calling `fail_all_requests()` — every live
+    request in the batch errored, by background work whose worst permitted
+    outcome is losing its own progress. Several calls in that window are
+    unguarded; `_specprefill_rope_installed` is the clearest, because its
+    `try` covers the import and `_find_attention_layers` but not the loop that
+    reads each layer's `.rope`.
+    """
+
+    def test_a_raising_idle_judgement_does_not_escape_the_step(self):
+        scheduler = _make_scheduler()
+        _queued(scheduler)
+        with patch.object(
+            scheduler, "_shadow_note_step", side_effect=RuntimeError("boom")
+        ):
+            output = scheduler.step()
+        assert output is not None
+        assert scheduler._shadow_job is None
+        assert not scheduler.has_requests()
+
+    def test_a_raising_runnable_predicate_does_not_escape_the_step(self):
+        """The RoPE inspection lives behind this one."""
+        scheduler = _make_scheduler()
+        _queued(scheduler)
+        with patch.object(
+            scheduler, "_shadow_runnable", side_effect=RuntimeError("no rope")
+        ):
+            output = scheduler.step()
+        assert output is not None
+        assert scheduler._shadow_job is None
+
+    def test_a_raising_chunk_path_does_not_escape_the_step(self):
+        scheduler = _make_scheduler()
+        _queued(scheduler)
+        scheduler._shadow_note_step(did_foreground_work=False)
+        scheduler._shadow_note_step(did_foreground_work=False)
+        with patch.object(
+            scheduler, "_shadow_step", side_effect=RuntimeError("boom")
+        ):
+            output = scheduler.step()
+        assert output is not None
+        assert scheduler._shadow_job is None
+
+    def test_the_foreground_outputs_are_untouched_by_the_failure(self):
+        scheduler = _make_scheduler()
+        _queued(scheduler)
+        with patch.object(
+            scheduler, "_shadow_note_step", side_effect=RuntimeError("boom")
+        ):
+            output = scheduler.step()
+        assert output.outputs == []
+        assert output.finished_request_ids == set()
+        assert output.prefill_eviction_request is None
+
+
+class TestRetiringStateMidChunkGivesTheFootprintBack:
+    """An extension that lands during a chunk retires the state, and the state
+    is holding a request entry and its paged blocks.
+
+    The publish immediately above kept them on purpose —
+    `retain_request_entry=not job.done`, and a job about to be rebuilt is not
+    done. The next window rebuilds under the same request id, which overwrites
+    the block table and orphans the previous references: never decremented,
+    never evictable, filling the paged cache until the memory throttle starts
+    refusing the recovery chunks outright. `_shadow_finish`'s own comment names
+    that consequence for the path it guards; this is the path that did not.
+    """
+
+    def _extended_mid_chunk(self, scheduler):
+        job = _queued(scheduler)
+        state = _live_state(job, processed=BLOCK)
+        state.shadow_target_tokens = job.target_tokens
+        job.prefill_state = state
+        # The turn that lands while the chunk is in flight.
+        job.target_tokens += BLOCK
+        job.tokens = job.tokens + list(range(9_000_000, 9_000_000 + BLOCK))
+        return job, state
+
+    def test_the_request_entry_and_blocks_go_back(self):
+        scheduler = _make_scheduler()
+        job, _state = self._extended_mid_chunk(scheduler)
+        with _cleanup_spy(scheduler) as spy, patch.object(
+            scheduler, "_step_prefill_chunk", return_value=False
+        ), patch.object(scheduler, "_shadow_publish"):
+            assert scheduler._shadow_step_inner() is True
+            _assert_cleanup_fired(spy)
+        assert job.prefill_state is None
+
+    def test_the_job_itself_survives_and_stays_runnable(self):
+        """Only the work is retired. The job keeps its committed prefix and
+        its lineage so the next window extends rather than starts over."""
+        scheduler = _make_scheduler()
+        job, _state = self._extended_mid_chunk(scheduler)
+        job.note_published(BLOCK)
+        with patch.object(
+            scheduler, "_step_prefill_chunk", return_value=False
+        ), patch.object(scheduler, "_shadow_publish"):
+            scheduler._shadow_step_inner()
+        assert scheduler._shadow_job is job
+        assert not job.cancelled
+        assert not job.done
+        assert job.committed_tokens == BLOCK

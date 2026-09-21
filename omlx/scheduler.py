@@ -13342,9 +13342,10 @@ class Scheduler:
         """Whether a SpecPrefill RoPE wrapper is installed on the shared model.
 
         `_specprefill_active_request_id` is bookkeeping and is not a reliable
-        answer to this question: `_requeue_or_fail_prefill` clears it without calling
-        `cleanup_rope`, and `_unwrap_rope` documents the leftover wrapper as an
-        expected state. A dense forward taken while the wrapper is installed
+        answer to this question: `sparse_prefill` installs the wrapper in a
+        `finally` that runs before the id is ever set, and `_unwrap_rope`
+        documents a wrapper surviving between requests as an expected state
+        (#766). A dense forward taken while the wrapper is installed
         reads another request's position offset, and the shadow would then
         publish positionally wrong KV as ordinary canonical state — the one
         failure this design exists to make impossible. So ask the model.
@@ -13371,6 +13372,31 @@ class Scheduler:
                 return True
         return False
 
+    def _shadow_foreign_engine_busy(self) -> bool:
+        """Foreground work on another engine in this process.
+
+        `EnginePool` gives every model its own `Scheduler` and its own loop,
+        and they share one GPU. This scheduler's lists therefore answer "am I
+        idle", not "is the machine idle", and a recovery chunk started on the
+        strength of the first one lands on a GPU the second one is using. The
+        foreground prefill path already reads the process-global decode
+        registry for exactly this reason; recovery reads it too, and the
+        prefill tracker with it, because a recovery chunk is a prefill and a
+        foreign prefill is what it would collide with.
+
+        The job's own request id is excluded from the prefill half: a job
+        between chunks still holds its entry, and a job that stood down for
+        itself would never run at all.
+        """
+        if self._others_decoding():
+            return True
+        job = self._shadow_job
+        mine = (self._shadow_request_id(job),) if job is not None else ()
+        with suppress(Exception):
+            if get_prefill_tracker().any_active(mine):
+                return True
+        return False
+
     def _shadow_runnable(self) -> bool:
         return shadow_is_runnable(
             enabled=self._shadow_enabled(),
@@ -13393,6 +13419,7 @@ class Scheduler:
             specprefill_active=self._specprefill_rope_installed(),
             inbound_requests=self._shadow_inbound_count(),
             consecutive_idle_steps=self._consecutive_idle_steps,
+            foreign_engine_busy=self._shadow_foreign_engine_busy(),
         )
 
     def _shadow_begin_state(self, job: ShadowJob) -> Any:
@@ -13537,7 +13564,7 @@ class Scheduler:
             boundary = job.publishable_boundary()
             if boundary:
                 self._shadow_publish(job, boundary, state)
-            job.prefill_state = None
+            self._shadow_retire_state(job)
             return True
 
         boundary = job.publishable_boundary()
@@ -13548,6 +13575,27 @@ class Scheduler:
             job.note_reached_target()
             self._shadow_finish(job, state)
         return True
+
+    def _shadow_retire_state(self, job: ShadowJob) -> None:
+        """Give back everything the live prefill state was holding.
+
+        The job survives; only its work does not. The last publish retained
+        the request entry on purpose — `retain_request_entry=not job.done`,
+        and a job that is about to be rebuilt is not done — so the entry and
+        its block references are still held here and releasing them is this
+        method's job. Without it the next `_shadow_begin_state` re-registers
+        the same request id, the block table is overwritten, and the previous
+        references are orphaned: never decremented, never evictable, filling
+        the paged cache until the memory throttle starts refusing the recovery
+        chunks outright.
+        """
+        job.prefill_state = None
+        rid = self._shadow_request_id(job)
+        self._drop_boundary_snapshots_for_request(rid)
+        self.requests.pop(rid, None)
+        self._prefix_cache_prepared.discard(rid)
+        get_prefill_tracker().remove(rid)
+        self._release_paged_cache_for_request(rid)
 
     def _shadow_park_job(self, job: ShadowJob, reason: str) -> None:
         """Retire a job's work without retiring the job.
@@ -13566,13 +13614,7 @@ class Scheduler:
             job.committed_tokens,
         )
         job.note_reached_target()
-        job.prefill_state = None
-        rid = self._shadow_request_id(job)
-        self._drop_boundary_snapshots_for_request(rid)
-        self.requests.pop(rid, None)
-        self._prefix_cache_prepared.discard(rid)
-        get_prefill_tracker().remove(rid)
-        self._release_paged_cache_for_request(rid)
+        self._shadow_retire_state(job)
 
     def _shadow_note_yield(self, job: ShadowJob, reason: str) -> None:
         """Count a chunk that did not run, and give up after too many."""
@@ -13940,6 +13982,9 @@ class Scheduler:
             or self._pending_async_removes
             or self._pending_reclaim_request
             or self._shadow_inbound_count()
+            # A chunk this scheduler declined to start because another engine
+            # was working is waiting for a reason, and the reason ends.
+            or self._shadow_foreign_engine_busy()
         )
 
     def _shadow_note_step(self, did_foreground_work: bool) -> None:
@@ -14294,50 +14339,68 @@ class Scheduler:
         # Progressive shadow prefill. Last in the step on purpose: every
         # foreground decision above has already been made, so the idle
         # judgement below is about this step's real outcome rather than a
-        # prediction of it. A chunk runs only when the engine had nothing to
-        # do for two consecutive steps; the second step is the window in which
-        # an arriving request can announce itself, which a back-to-back slice
-        # would otherwise never leave open.
+        # prediction of it.
+        #
+        # Guarded, because this runs *after* step()'s own try/except. Anything
+        # escaping here leaves step() altogether, and the engine loop answers
+        # an escaped exception by calling fail_all_requests() — every live
+        # request in the batch errored, by background work that is allowed to
+        # lose nothing but its own progress.
         if self._shadow_enabled():
-            self._shadow_note_step(bool(output.has_work))
-            if self._shadow_runnable():
-                self._shadow_blocked_idle_steps = 0
-                self._shadow_counters.runnable_steps += 1
-                ran = self._shadow_step()
-                # Reset on a yield too. The two-idle-step rule exists to leave
-                # a step in which an arriving request can announce itself, and
-                # a yield that did not reset it re-entered the shadow on the
-                # very next step — up to eight times in a row, with no such
-                # window between them.
-                self._consecutive_idle_steps = 0
-                if ran:
-                    # A shadow chunk is work, so the engine loop keeps
-                    # stepping rather than sleeping between chunks.
-                    output.has_work = True
-            elif (
-                self._shadow_job is not None
-                and not self._shadow_job.cancelled
-                and not self._shadow_job.done
-            ):
-                # Distinguish "no service because the budget is spent" from
-                # "no service because the engine was never idle". A finished
-                # job is neither, so it is excluded here as it is in the
-                # runnable predicate.
-                if (
-                    not self._shadow_foreground_busy()
-                    and not self._shadow_inbound_count()
-                ):
-                    self._shadow_counters.runnable_steps += 1
-                if self._shadow_engine_has_foreground():
-                    # A busy engine is a reason, and it ends. The loop would be
-                    # stepping for the foreground anyway.
-                    self._shadow_blocked_idle_steps = 0
-                else:
-                    self._shadow_note_blocked_step()
-            else:
-                self._shadow_blocked_idle_steps = 0
+            try:
+                self._shadow_after_step(output)
+            except Exception:  # noqa: BLE001
+                logger.exception("Shadow: step failed; dropping the recovery job")
+                with suppress(Exception):
+                    self._shadow_drop_job("step_failed")
 
         return output
+
+    def _shadow_after_step(self, output: SchedulerOutput) -> None:
+        """Advance the recovery job, if this step left the engine idle for it.
+
+        A chunk runs only when the engine had nothing to do for two
+        consecutive steps; the second step is the window in which an arriving
+        request can announce itself, which a back-to-back slice would
+        otherwise never leave open.
+        """
+        self._shadow_note_step(bool(output.has_work))
+        if self._shadow_runnable():
+            self._shadow_blocked_idle_steps = 0
+            self._shadow_counters.runnable_steps += 1
+            ran = self._shadow_step()
+            # Reset on a yield too. The two-idle-step rule exists to leave
+            # a step in which an arriving request can announce itself, and
+            # a yield that did not reset it re-entered the shadow on the
+            # very next step — up to eight times in a row, with no such
+            # window between them.
+            self._consecutive_idle_steps = 0
+            if ran:
+                # A shadow chunk is work, so the engine loop keeps
+                # stepping rather than sleeping between chunks.
+                output.has_work = True
+        elif (
+            self._shadow_job is not None
+            and not self._shadow_job.cancelled
+            and not self._shadow_job.done
+        ):
+            # Distinguish "no service because the budget is spent" from
+            # "no service because the engine was never idle". A finished
+            # job is neither, so it is excluded here as it is in the
+            # runnable predicate.
+            if (
+                not self._shadow_foreground_busy()
+                and not self._shadow_inbound_count()
+            ):
+                self._shadow_counters.runnable_steps += 1
+            if self._shadow_engine_has_foreground():
+                # A busy engine is a reason, and it ends. The loop would be
+                # stepping for the foreground anyway.
+                self._shadow_blocked_idle_steps = 0
+            else:
+                self._shadow_note_blocked_step()
+        else:
+            self._shadow_blocked_idle_steps = 0
 
     def _publish_admin_snapshot(self) -> None:
         """Atomically publish a fresh admin-visible snapshot.

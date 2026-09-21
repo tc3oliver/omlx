@@ -353,6 +353,7 @@ def shadow_is_runnable(
     specprefill_active: bool,
     inbound_requests: int,
     consecutive_idle_steps: int,
+    foreign_engine_busy: bool = False,
     min_idle_steps: int = 2,
     now: float | None = None,
 ) -> bool:
@@ -374,12 +375,19 @@ def shadow_is_runnable(
       whole duration, so back-to-back slices leave no window in which a request
       can announce itself. Requiring two idle steps buys that window back at a
       cost of one step interval per slice.
+    - ``foreign_engine_busy`` — every other clause here reads one scheduler's
+      own lists, and a process can hold several engines sharing one GPU. An
+      engine whose own lists are empty is idle; the *machine* it is about to
+      take a slice on may not be. Recovery is the lowest-priority work in the
+      process, so it stands down for foreground work anywhere in it.
     """
     if not enabled or not has_job:
         return False
     if specprefill_active:
         return False
     if waiting_requests or running_requests or prefilling_requests or inbound_requests:
+        return False
+    if foreign_engine_busy:
         return False
     if consecutive_idle_steps < min_idle_steps:
         return False
