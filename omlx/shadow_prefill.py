@@ -397,7 +397,7 @@ def shadow_is_runnable(
 def apply_shadow_prefill_settings(scheduler_config: object, model_settings: object) -> None:
     """Carry a model's shadow-prefill knobs onto a shared ``SchedulerConfig``.
 
-    Three of the four: ``shadow_prefill_budget_window_s`` is deliberately not
+    Four of the five: ``shadow_prefill_budget_window_s`` is deliberately not
     exposed per model. It is the grain the ceiling is enforced at rather than
     the ceiling, changing it changes what the reported share means, and no
     experiment here varies it. It stays at its ``SchedulerConfig`` default.
@@ -415,6 +415,9 @@ def apply_shadow_prefill_settings(scheduler_config: object, model_settings: obje
     scheduler_config.shadow_prefill_publish_mode = str(
         getattr(model_settings, "shadow_prefill_publish_mode", "progressive")
         or "progressive"
+    )
+    scheduler_config.shadow_prefill_slice_tokens = int(
+        getattr(model_settings, "shadow_prefill_slice_tokens", 0) or 0
     )
 
 

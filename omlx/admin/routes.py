@@ -355,6 +355,7 @@ class ModelSettingsRequest(BaseModel):
     shadow_prefill_enabled: bool | None = None
     shadow_prefill_budget_pct: float | None = None
     shadow_prefill_publish_mode: str | None = None
+    shadow_prefill_slice_tokens: int | None = None
     # DFlash (block diffusion speculative decoding)
     dflash_enabled: bool | None = None
     dflash_draft_model: str | None = None
@@ -3063,6 +3064,10 @@ async def update_model_settings(
     if "shadow_prefill_publish_mode" in sent:
         current_settings.shadow_prefill_publish_mode = (
             request.shadow_prefill_publish_mode or "progressive"
+        )
+    if "shadow_prefill_slice_tokens" in sent:
+        current_settings.shadow_prefill_slice_tokens = int(
+            request.shadow_prefill_slice_tokens or 0
         )
     # DFlash settings
     if "dflash_enabled" in sent:

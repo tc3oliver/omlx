@@ -409,6 +409,10 @@ class ModelSettings:
     shadow_prefill_enabled: bool = False
     shadow_prefill_budget_pct: float = 0.0  # Ceiling on shadow's share of wall time, 0-100
     shadow_prefill_publish_mode: str = "progressive"  # "progressive" | "terminal"
+    # Tokens per recovery execution slice; 0 = the ordinary prefill step size.
+    # Not the publication grain: recovery still publishes only at cache block
+    # boundaries. This is the slice a foreground request can arrive behind.
+    shadow_prefill_slice_tokens: int = 0
 
     # DFlash (block diffusion speculative decoding)
     dflash_enabled: bool = False
@@ -543,6 +547,8 @@ class ModelSettings:
             )
         if not 0 <= self.shadow_prefill_budget_pct <= 100:
             raise ValueError("shadow_prefill_budget_pct must be between 0 and 100")
+        if self.shadow_prefill_slice_tokens < 0:
+            raise ValueError("shadow_prefill_slice_tokens must not be negative")
 
     def to_dict(self) -> dict:
         """Convert to dictionary, excluding None values.

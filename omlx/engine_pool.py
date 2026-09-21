@@ -925,6 +925,10 @@ class EnginePool:
                 "shadow_prefill_publish_mode",
                 data.get("shadow_prefill_publish_mode", "progressive"),
             )
+            add(
+                "shadow_prefill_slice_tokens",
+                data.get("shadow_prefill_slice_tokens", 0),
+            )
 
         dflash_active = (
             bool(data.get("dflash_enabled", False))

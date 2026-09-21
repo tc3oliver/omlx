@@ -1688,6 +1688,11 @@ class SchedulerConfig:
     # when the whole target completes.
     shadow_prefill_publish_mode: str = "progressive"
 
+    # Tokens per recovery *execution* slice, which is deliberately not the
+    # publication grain. 0 leaves recovery on the ordinary prefill step size,
+    # which is what made the worst foreground wait a whole cache block.
+    shadow_prefill_slice_tokens: int = 0
+
     # Model identification (for cache isolation between different models)
     model_name: str = ""  # OpenAI API model name (e.g., "mlx-community/Llama-3.2-3B")
     model_path: str = ""  # Filesystem path to the model (e.g., "/cache/models--Org--Name/snapshots/abc123")
@@ -5644,6 +5649,7 @@ class Scheduler:
             state.tokens_processed, remaining
         )
         n = min(prefill_step_size, remaining)
+        n = self._shadow_slice_cap(state.request, n)
 
         if state.tokens_processed == 0:
             Scheduler._clear_cache(self)
@@ -12955,6 +12961,15 @@ class Scheduler:
         had already arrived.
         """
         self._shadow_inbound[request_id] = time.monotonic()
+        from . import shadow_trace as _shadow_trace
+
+        if _shadow_trace.enabled():
+            with suppress(Exception):
+                _shadow_trace.record(
+                    "foreground.arrival",
+                    request_id=request_id,
+                    at_s=round(time.perf_counter(), 6),
+                )
 
     def note_admitted_request(self, request_id: str) -> None:
         self._shadow_inbound.pop(request_id, None)
@@ -13397,6 +13412,29 @@ class Scheduler:
                 return True
         return False
 
+    def _shadow_slice_cap(self, request: Any, n: int) -> int:
+        """Cap a recovery slice, which is not the same thing as its block.
+
+        Recovery publishes at a cache block boundary because that is the only
+        place canonical state exists for a non-sliceable layer. It does not
+        have to *compute* a whole block at a time, and the two were the same
+        number only because nothing had separated them. The one a foreground
+        request waits for is this one: a slice cannot be interrupted once it is
+        handed to the model, and at the block grain an arriving request waited
+        up to 14.4 s behind one.
+
+        Shrinking it changes nothing about publication.
+        `clamp_prefill_chunk_to_boundary` already stops a slice overshooting a
+        boundary, `should_emit_prefill_boundary` fires only on exact block
+        multiples, and `safe_publish_boundary` floors publication to them. More
+        slices reach the same boundaries; they simply leave a gap in between
+        for a request to arrive in.
+        """
+        if not getattr(request, "is_shadow", False):
+            return n
+        cap = int(getattr(self.config, "shadow_prefill_slice_tokens", 0) or 0)
+        return min(n, cap) if cap > 0 else n
+
     def _shadow_runnable(self) -> bool:
         return shadow_is_runnable(
             enabled=self._shadow_enabled(),
@@ -13483,12 +13521,60 @@ class Scheduler:
         the one number that has to be right.
         """
         started = time.perf_counter()
+        before = self._shadow_job
+        tokens_before = before.processed_tokens if before is not None else None
+        committed_before = before.committed_tokens if before is not None else None
         try:
             return self._shadow_step_inner()
         finally:
             elapsed = time.perf_counter() - started
             self._shadow_budget.note_service(elapsed)
             self._shadow_counters.service_s += elapsed
+            self._shadow_trace_slice(
+                started, elapsed, tokens_before, committed_before
+            )
+
+    def _shadow_trace_slice(
+        self,
+        started: float,
+        elapsed: float,
+        tokens_before: int | None,
+        committed_before: int | None,
+    ) -> None:
+        """One record per uninterruptible recovery slice. Experiment-only.
+
+        This is the unit a foreground request waits behind, so it is the unit
+        the trace has to be able to reconstruct: when it started, when it gave
+        the thread back, how much it moved, whether it published on the way,
+        and whether a request was already waiting when it finished.
+        """
+        from . import shadow_trace as _shadow_trace
+
+        if not _shadow_trace.enabled():
+            return
+        job = self._shadow_job
+        with suppress(Exception):
+            _shadow_trace.record(
+                "shadow.slice",
+                started_s=round(started, 6),
+                ended_s=round(started + elapsed, 6),
+                duration_s=round(elapsed, 6),
+                slice_cap=int(
+                    getattr(self.config, "shadow_prefill_slice_tokens", 0) or 0
+                ),
+                tokens_before=tokens_before,
+                tokens_after=job.processed_tokens if job is not None else None,
+                committed_before=committed_before,
+                committed_after=job.committed_tokens if job is not None else None,
+                published=(
+                    job is not None
+                    and committed_before is not None
+                    and job.committed_tokens > committed_before
+                ),
+                job_alive=job is not None,
+                inbound_at_end=self._shadow_inbound_count(),
+                foreground_at_end=self._shadow_engine_has_foreground(),
+            )
 
     def _shadow_step_inner(self) -> bool:
         """One chunk, the same grain the foreground chunked prefill uses,
