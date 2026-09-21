@@ -2135,6 +2135,9 @@ class Scheduler:
         # says whether the budget or the workload is the limit.
         self._shadow_idle_wall_s = 0.0
         self._shadow_last_step_s: float | None = None
+        # Whether the previous step found the engine idle, which a chunk must
+        # not clear: the chunk ran inside an offered interval.
+        self._shadow_prev_step_idle = False
         # Steps in a row with nothing to do. A shadow chunk holds the
         # interpreter lock for its whole duration, so starting one on the first
         # idle step leaves no window in which an arriving request can announce
@@ -13113,10 +13116,20 @@ class Scheduler:
 
         tokens = list(getattr(request, "prompt_token_ids", None) or [])
         block = self.config.paged_cache_block_size
-        # Only whole blocks are publishable, so only whole blocks are targeted.
-        target = (len(tokens) // block) * block
-        if target <= 0:
+        # Only whole blocks are publishable, so the job targets the last whole
+        # block — plus one token. The prefill path holds the final token back
+        # for the generation kickoff, so a job targeting exactly the boundary
+        # stops one token short of it and publishes the block *before* it
+        # instead. On a session whose whole prompt is two blocks that is the
+        # difference between recovering half of it and recovering all of it:
+        # the job reached its target on every idle window, committed 4,096 of
+        # 8,192 every time, and re-read the same tokens for the rest of the
+        # session. The extra token is not published; it is there so the
+        # boundary below it can be.
+        boundary = (len(tokens) // block) * block
+        if boundary <= 0:
             return
+        target = min(len(tokens), boundary + 1)
         tokens = tokens[:target]
 
         self._shadow_last_debt = canonical_debt(
@@ -13250,7 +13263,18 @@ class Scheduler:
         return shadow_is_runnable(
             enabled=self._shadow_enabled(),
             budget=self._shadow_budget,
-            has_job=self._shadow_job is not None and not self._shadow_job.cancelled,
+            # A job that has reached its target is not work. Without the
+            # `done` clause it is: the state is retired on completion, so the
+            # next idle step rebuilds it and re-reads the whole target from
+            # the last committed boundary, publishes nothing new, finishes,
+            # and does it again on the next window — all of it charged to the
+            # budget. One 8K session spent every idle window of its run
+            # re-reading the same 4,096 tokens.
+            has_job=(
+                self._shadow_job is not None
+                and not self._shadow_job.cancelled
+                and not self._shadow_job.done
+            ),
             waiting_requests=len(self.waiting),
             running_requests=len(self.running),
             prefilling_requests=len(self.prefilling),
@@ -13705,10 +13729,18 @@ class Scheduler:
         place that knows which steps were idle.
         """
         now = time.perf_counter()
-        was_idle = self._consecutive_idle_steps > 0
         last = self._shadow_last_step_s
         self._shadow_last_step_s = now
-        if was_idle and last is not None and self._shadow_job is not None:
+        # The interval that just ended counts as offered when the *previous*
+        # step found the engine idle. `_consecutive_idle_steps` cannot stand
+        # in for that: a chunk resets it, so the chunk's own seconds would be
+        # charged to service and not to the denominator, and the share could
+        # come out above one.
+        if (
+            self._shadow_prev_step_idle
+            and last is not None
+            and self._shadow_job is not None
+        ):
             self._shadow_idle_wall_s += max(0.0, now - last)
         if (
             did_foreground_work
@@ -13718,8 +13750,10 @@ class Scheduler:
             if self._consecutive_idle_steps and self._shadow_job is not None:
                 self._shadow_counters.yielded_steps += 1
             self._consecutive_idle_steps = 0
+            self._shadow_prev_step_idle = False
             return
         self._consecutive_idle_steps += 1
+        self._shadow_prev_step_idle = True
 
     def step(self) -> SchedulerOutput:
         """

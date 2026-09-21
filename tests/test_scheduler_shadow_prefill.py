@@ -67,8 +67,10 @@ class TestCandidateAdmission:
         scheduler = _make_scheduler()
         scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
         assert scheduler._shadow_job is not None
-        # 1000 tokens, 256-token blocks: only whole blocks are publishable.
-        assert scheduler._shadow_job.target_tokens == 768
+        # 1000 tokens, 256-token blocks: only whole blocks are publishable,
+        # and the target carries one token past the last boundary so the
+        # prefill's held-back final token does not cost the job that block.
+        assert scheduler._shadow_job.target_tokens == 769
 
     def test_a_dense_request_queues_nothing(self):
         """A dense request already stored its own checkpoint. There is no debt."""
@@ -102,7 +104,7 @@ class TestCandidateAdmission:
         first.committed_tokens = 512
         scheduler.note_shadow_candidate(_sparse_request(2000, rid="r2", scheduler=scheduler))
         assert scheduler._shadow_job is first
-        assert scheduler._shadow_job.target_tokens == 1792
+        assert scheduler._shadow_job.target_tokens == 1793
         assert scheduler._shadow_job.committed_tokens == 512
 
     def test_a_rewritten_prefix_replaces_the_job(self):
@@ -377,6 +379,80 @@ class TestLoopLiveness:
         assert not budget.allows()
         assert scheduler.has_requests()
         assert not scheduler._shadow_runnable()
+
+
+class TestFinishedJobStopsRunning:
+    """A job that reached its target must stop being runnable.
+
+    The prefill state is retired on completion, so a finished job that still
+    counts as runnable rebuilds it on the next idle step, re-reads its whole
+    target from the last committed boundary, publishes nothing new and
+    finishes again — every idle window, charged to the budget. This was
+    observed: one 8K session spent its entire run re-reading the same 4,096
+    tokens.
+    """
+
+    def test_a_job_that_reached_its_target_is_not_runnable(self):
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        scheduler._shadow_note_step(did_foreground_work=False)
+        scheduler._shadow_note_step(did_foreground_work=False)
+        assert scheduler._shadow_runnable()
+        scheduler._shadow_job.note_reached_target()
+        assert not scheduler._shadow_runnable()
+        assert not scheduler.has_requests()
+
+    def test_an_append_makes_it_runnable_again(self):
+        """Finishing retires the work, it does not retire the job: the next
+        turn extends the same job rather than starting over from nothing."""
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        scheduler._shadow_job.note_reached_target()
+        scheduler._shadow_note_step(did_foreground_work=False)
+        scheduler._shadow_note_step(did_foreground_work=False)
+        assert not scheduler._shadow_runnable()
+        scheduler.note_shadow_candidate(_sparse_request(2000, scheduler=scheduler))
+        assert scheduler._shadow_runnable()
+
+
+class TestIdleWallAccounting:
+    """The denominator for "of the time it was offered, how much did it use".
+
+    A share of wall time cannot tell a job that declined to run from a
+    session that never went idle. These pin the only tricky part of the
+    measurement: which intervals count.
+    """
+
+    def test_a_busy_step_contributes_nothing(self):
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        scheduler._shadow_note_step(did_foreground_work=True)
+        scheduler._shadow_note_step(did_foreground_work=True)
+        assert scheduler._shadow_idle_wall_s == 0.0
+
+    def test_an_interval_between_two_idle_steps_counts(self):
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        scheduler._shadow_note_step(did_foreground_work=False)
+        scheduler._shadow_note_step(did_foreground_work=False)
+        assert scheduler._shadow_idle_wall_s > 0.0
+
+    def test_a_chunk_does_not_erase_the_interval_it_ran_in(self):
+        """A chunk resets the idle run, and its own seconds are still offered
+        time. Charging them to service and not to the denominator would let
+        the reported share come out above one, which is not a share."""
+        scheduler = _make_scheduler()
+        scheduler.note_shadow_candidate(_sparse_request(1000, scheduler=scheduler))
+        scheduler._shadow_note_step(did_foreground_work=False)
+        scheduler._consecutive_idle_steps = 0      # what a chunk leaves behind
+        scheduler._shadow_note_step(did_foreground_work=False)
+        assert scheduler._shadow_idle_wall_s > 0.0
+
+    def test_nothing_accrues_without_a_job(self):
+        scheduler = _make_scheduler()
+        scheduler._shadow_note_step(did_foreground_work=False)
+        scheduler._shadow_note_step(did_foreground_work=False)
+        assert scheduler._shadow_idle_wall_s == 0.0
 
 
 class TestForegroundRoute:

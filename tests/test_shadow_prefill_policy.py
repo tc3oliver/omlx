@@ -349,6 +349,35 @@ class TestPublication:
         assert job.publishable_boundary() == 0
 
 
+class TestHeldBackToken:
+    """The prefill keeps the last token back, and the target has to allow for it.
+
+    ``_step_prefill_chunk`` stops one token short of the range it was given,
+    because that token is the generation kickoff. A job whose target is
+    exactly a block boundary therefore tops out at ``boundary - 1`` and
+    publishes the block below it. On a two-block session that is the
+    difference between recovering all of it and recovering half: the job
+    reached its target on every idle window, committed the same 4,096 of
+    8,192 each time, and re-read the same tokens for the rest of the session.
+    """
+
+    def _job(self, target, block=4096):
+        return ShadowJob(
+            session_key="s", tokens=list(range(target)), target_tokens=target,
+            block_size=block,
+        )
+
+    def test_a_target_on_the_boundary_loses_the_block_below_it(self):
+        job = self._job(8192)
+        job.processed_tokens = 8191          # what the prefill actually reaches
+        assert job.publishable_boundary() == 4096
+
+    def test_a_target_one_past_the_boundary_publishes_it(self):
+        job = self._job(8193)
+        job.processed_tokens = 8192
+        assert job.publishable_boundary() == 8192
+
+
 class TestSingleFlightGrowth:
     def test_an_append_extends_the_live_job(self):
         job = ShadowJob(
