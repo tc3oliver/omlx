@@ -32,11 +32,36 @@ class DraftPrefixCache(Protocol):
         tokens: Sequence[int],
         cache_data: list[Any],
         model_cache_config: Any = ...,
+        boundary_snapshots: dict[int, list[Any]] | None = ...,
     ) -> Any: ...
+
+    block_size: int
 
 
 ExtractCacheStates = Callable[[list[Any]], tuple[list[dict[str, Any]], Any | None]]
 SyncAndClearCache = Callable[[], None]
+
+# Mirrors Scheduler._KNOWN_SLICEABLE_CACHE_TYPES. Importing it would make
+# omlx.scheduler -> omlx.specprefill.draft -> omlx.scheduler circular, and the
+# set is a property of the cache types rather than of the scheduler.
+_SLICEABLE_CACHE_TYPES = frozenset(
+    {
+        "KVCache",
+        "BatchKVCache",
+        "QuantizedKVCache",
+        "TurboQuantKVCache",
+        "BatchTurboQuantKVCache",
+        "ChunkedKVCache",
+        "MiniMaxM3KVCache",
+        "QSAKVCache",
+        "QSAQuantizedKVCache",
+    }
+)
+
+# One snapshot is enough to give the next turn a legal restore point, and it
+# bounds what a long prompt can pin in memory. Each stored turn repairs one
+# more block through store_cache's dedup backfill, so coverage still grows.
+_MAX_DRAFT_BOUNDARY_SNAPSHOTS = 1
 
 
 def run_specprefill_draft_scoring(
@@ -79,6 +104,62 @@ def run_specprefill_draft_scoring(
             except Exception as error:
                 log.debug(f"SpecPrefill: draft cache fetch failed: {error}")
 
+        # Own the cache object even on a miss. score_tokens would otherwise
+        # allocate it internally and only hand it back after scoring, leaving
+        # no way to read state at a block boundary. A fresh cache has offset 0,
+        # so the suffix it prefills is the whole prompt -- same work as before.
+        if draft_cache is None and draft_prefix_cache is not None:
+            try:
+                from mlx_lm.models.cache import make_prompt_cache
+
+                draft_cache = make_prompt_cache(draft_model)
+            except Exception as error:  # noqa: BLE001
+                log.debug(f"SpecPrefill: draft cache preallocation failed: {error}")
+
+        # Boundary snapshots keyed by absolute token count, exactly as
+        # Scheduler passes them for the target model. Without them every
+        # stored draft block carries a placeholder for each recurrent layer,
+        # because the only live state sits past the trailing partial block
+        # that store_cache skips -- so no prefix is ever restorable.
+        boundary_snapshots: dict[int, list[Any]] = {}
+        snapshot_block_size = (
+            getattr(draft_prefix_cache, "block_size", 0)
+            if draft_prefix_cache is not None
+            else 0
+        )
+
+        def capture_boundary(processed: int) -> None:
+            if (
+                draft_cache is None
+                or snapshot_block_size <= 0
+                or processed <= 0
+                or processed % snapshot_block_size != 0
+                or processed in boundary_snapshots
+            ):
+                return
+            # Sliceable layers are re-sliced from the live cache at store
+            # time, so carrying them here would pin the whole growing KV for
+            # nothing. None marks them skipped, as the target path does.
+            snapshot_cache = [
+                None if type(layer).__name__ in _SLICEABLE_CACHE_TYPES else layer
+                for layer in draft_cache
+            ]
+            if all(layer is None for layer in snapshot_cache):
+                return
+            try:
+                extracted, _config = extract_cache_states(snapshot_cache)
+            except Exception as error:  # noqa: BLE001
+                log.debug(
+                    f"SpecPrefill: draft boundary snapshot at {processed} "
+                    f"failed: {error}"
+                )
+                return
+            if not extracted:
+                return
+            boundary_snapshots[processed] = extracted
+            while len(boundary_snapshots) > _MAX_DRAFT_BOUNDARY_SNAPSHOTS:
+                del boundary_snapshots[min(boundary_snapshots)]
+
         tracker_extra = {
             "prompt_tokens": request.num_prompt_tokens,
             "system_tokens": request.specprefill_system_end,
@@ -90,6 +171,12 @@ def run_specprefill_draft_scoring(
         def report_score_progress(
             processed: int, total: int, phase: str
         ) -> None:
+            # "scoring" is the prefill phase; _prefill_draft calls back right
+            # after mx.eval'ing the chunk, so the cache holds exactly
+            # ``processed`` tokens here. Later phases append lookahead tokens
+            # and must not be snapshotted.
+            if phase == "scoring":
+                capture_boundary(processed)
             tracker.update(
                 request.request_id,
                 min(processed, total - 1),
@@ -134,6 +221,11 @@ def run_specprefill_draft_scoring(
         log_extra = []
         if draft_cached_tokens > 0:
             log_extra.append(f"draft cache hit {draft_cached_tokens}")
+        if boundary_snapshots:
+            log_extra.append(
+                "draft boundary "
+                + ",".join(str(tc) for tc in sorted(boundary_snapshots))
+            )
         log_extra.append(
             f"prompt {request.num_prompt_tokens} = system "
             f"{request.specprefill_system_end} + conv "
@@ -170,6 +262,7 @@ def run_specprefill_draft_scoring(
                         tokens_to_score,
                         extracted_cache,
                         model_cache_config=model_cache_config,
+                        boundary_snapshots=boundary_snapshots or None,
                     )
             except Exception as error:
                 log.debug(f"SpecPrefill: draft cache store failed: {error}")

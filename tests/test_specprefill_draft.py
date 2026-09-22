@@ -69,14 +69,17 @@ class _DraftCache:
         block_table: Any = None,
         reconstructed_cache: Any = None,
         fetch_error: Exception | None = None,
+        block_size: int = 1024,
     ) -> None:
         self.block_table = block_table
         self.reconstructed_cache = reconstructed_cache
         self.fetch_error = fetch_error
+        self.block_size = block_size
         self.fetches: list[tuple[str, list[int]]] = []
         self.preloads: list[Any] = []
         self.reconstructions: list[Any] = []
         self.stores: list[tuple[str, list[int], list[Any], Any]] = []
+        self.store_boundary_snapshots: list[Any] = []
 
     def fetch_cache(self, request_id: str, tokens: list[int]) -> tuple[Any, list[int]]:
         self.fetches.append((request_id, list(tokens)))
@@ -98,10 +101,12 @@ class _DraftCache:
         tokens: list[int],
         cache_data: list[Any],
         model_cache_config: Any = None,
+        boundary_snapshots: dict[int, list[Any]] | None = None,
     ) -> None:
         self.stores.append(
             (request_id, list(tokens), cache_data, model_cache_config)
         )
+        self.store_boundary_snapshots.append(boundary_snapshots)
 
 
 def _request_and_plan() -> tuple[Request, Any]:
@@ -257,3 +262,87 @@ def test_scoring_error_clears_request_and_tracker():
     assert logger.error_messages == [
         "SpecPrefill scoring failed, falling back to normal path: boom"
     ]
+
+
+class _RecurrentLayer:
+    """Stands in for a non-sliceable (GDN/ArraysCache) layer."""
+
+
+class KVCache:  # noqa: N801 - name is the sliceability signal
+    """Stands in for a sliceable attention layer, matched by class name."""
+
+
+def test_boundary_snapshots_are_captured_and_passed_to_store():
+    """A draft store carries real recurrent state at each block boundary.
+
+    Without this the only state the draft ever holds sits past the trailing
+    partial block that store_cache skips, so every stored block keeps a
+    placeholder for each recurrent layer and no prefix is restorable.
+    """
+    request, plan = _request_and_plan()
+    block_table = SimpleNamespace(num_tokens=3)
+    recurrent, sliceable = _RecurrentLayer(), KVCache()
+    reconstructed_cache = [recurrent, sliceable]
+    draft_cache = _DraftCache(block_table, reconstructed_cache, block_size=4)
+    seen_snapshot_caches: list[list[Any]] = []
+
+    def extract_cache_states(cache: list[Any]) -> tuple[list[dict[str, Any]], Any]:
+        seen_snapshot_caches.append(list(cache))
+        return [{"state": "recurrent"}, None], None
+
+    def score_tokens(model: Any, tokens: list[int], **kwargs: Any) -> tuple[Any, Any]:
+        report = kwargs["progress_callback"]
+        # _prefill_draft reports each chunk twice: once before the eval with
+        # the old count, once after with the new one.
+        for processed in (0, 4, 4, 8, 8, 12, 12):
+            report(processed, plan.n_to_score, "scoring")
+        report(plan.n_to_score, plan.n_to_score, "lookahead")
+        return mx.zeros(plan.n_to_score), reconstructed_cache
+
+    _run(
+        request,
+        plan,
+        draft_cache=draft_cache,
+        score_tokens=score_tokens,
+        extract_cache_states=extract_cache_states,
+    )
+
+    # Sliceable layers are re-sliced from the live cache at store time, so
+    # they are nulled here rather than pinning the growing KV.
+    assert seen_snapshot_caches
+    assert all(snap == [recurrent, None] for snap in seen_snapshot_caches[:-1])
+
+    passed = draft_cache.store_boundary_snapshots[-1]
+    assert passed is not None
+    # Only the newest boundary is retained, and it is block-aligned.
+    assert list(passed) == [12]
+    assert all(tc % draft_cache.block_size == 0 for tc in passed)
+    assert passed[12] == [{"state": "recurrent"}, None]
+
+
+def test_boundary_snapshots_are_not_captured_off_block_boundaries():
+    request, plan = _request_and_plan()
+    block_table = SimpleNamespace(num_tokens=3)
+    reconstructed_cache = [_RecurrentLayer()]
+    draft_cache = _DraftCache(block_table, reconstructed_cache, block_size=8)
+
+    def extract_cache_states(cache: list[Any]) -> tuple[list[dict[str, Any]], Any]:
+        return [{"state": "recurrent"}], None
+
+    def score_tokens(model: Any, tokens: list[int], **kwargs: Any) -> tuple[Any, Any]:
+        report = kwargs["progress_callback"]
+        for processed in (3, 5, 7, 9):  # none divisible by 8
+            report(processed, plan.n_to_score, "scoring")
+        return mx.zeros(plan.n_to_score), reconstructed_cache
+
+    _run(
+        request,
+        plan,
+        draft_cache=draft_cache,
+        score_tokens=score_tokens,
+        extract_cache_states=extract_cache_states,
+    )
+
+    # No aligned boundary was reached, so the store falls back to today's
+    # behaviour rather than committing state at an unaligned point.
+    assert draft_cache.store_boundary_snapshots[-1] is None
