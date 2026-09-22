@@ -58,10 +58,36 @@ _SLICEABLE_CACHE_TYPES = frozenset(
     }
 )
 
-# One snapshot is enough to give the next turn a legal restore point, and it
-# bounds what a long prompt can pin in memory. Each stored turn repairs one
-# more block through store_cache's dedup backfill, so coverage still grows.
-_MAX_DRAFT_BOUNDARY_SNAPSHOTS = 1
+def _last_reachable_boundary(
+    cached_len: int, n_to_score: int, step: int, block_size: int
+) -> int | None:
+    """Largest block boundary the draft prefill will actually report.
+
+    ``_prefill_draft`` calls back at ``cached_len + j*step`` for
+    ``j = 0..floor((m-1)/step)``, then once at ``m-1`` and once at ``m``,
+    where ``m`` is the uncached suffix length. Knowing the positions up
+    front means the state can be captured once, at the only boundary worth
+    publishing, instead of at every block boundary on the way there.
+
+    Returns ``None`` when no reported position is block-aligned and beyond
+    ``cached_len`` -- there is then nothing new to publish at this step.
+    """
+    if block_size <= 0 or step <= 0:
+        return None
+    m = n_to_score - cached_len
+    if m <= 0:
+        return None
+    best: int | None = None
+    if m > 1:
+        for j in range((m - 1) // step, -1, -1):
+            candidate = cached_len + j * step
+            if candidate > cached_len and candidate % block_size == 0:
+                best = candidate
+                break
+    end = cached_len + m
+    if end % block_size == 0 and end > cached_len and (best is None or end > best):
+        best = end
+    return best
 
 
 def run_specprefill_draft_scoring(
@@ -122,18 +148,38 @@ def run_specprefill_draft_scoring(
         # because the only live state sits past the trailing partial block
         # that store_cache skips -- so no prefix is ever restorable.
         boundary_snapshots: dict[int, list[Any]] = {}
+        extraction_count = 0
         snapshot_block_size = (
             getattr(draft_prefix_cache, "block_size", 0)
             if draft_prefix_cache is not None
             else 0
         )
 
+        # Pick the one boundary worth publishing before scoring starts.
+        # Extracting at every block boundary and keeping only the last cost
+        # a full state extraction per block for nothing.
+        scoring_step = prefill_step_size
+        target_boundary = _last_reachable_boundary(
+            draft_cached_tokens, n_to_score, scoring_step, snapshot_block_size
+        )
+        if target_boundary is None and snapshot_block_size > 0:
+            # A suffix shorter than one prefill chunk crosses no reported
+            # boundary, so the restore point would be republished forever and
+            # reuse would stall there. Chunk on the block size instead, which
+            # is what makes the next full block reachable.
+            fallback = _last_reachable_boundary(
+                draft_cached_tokens, n_to_score, snapshot_block_size, snapshot_block_size
+            )
+            if fallback is not None:
+                scoring_step = snapshot_block_size
+                target_boundary = fallback
+
         def capture_boundary(processed: int) -> None:
+            nonlocal extraction_count
             if (
                 draft_cache is None
-                or snapshot_block_size <= 0
-                or processed <= 0
-                or processed % snapshot_block_size != 0
+                or target_boundary is None
+                or processed != target_boundary
                 or processed in boundary_snapshots
             ):
                 return
@@ -147,6 +193,7 @@ def run_specprefill_draft_scoring(
             if all(layer is None for layer in snapshot_cache):
                 return
             try:
+                extraction_count += 1
                 extracted, _config = extract_cache_states(snapshot_cache)
             except Exception as error:  # noqa: BLE001
                 log.debug(
@@ -157,8 +204,6 @@ def run_specprefill_draft_scoring(
             if not extracted:
                 return
             boundary_snapshots[processed] = extracted
-            while len(boundary_snapshots) > _MAX_DRAFT_BOUNDARY_SNAPSHOTS:
-                del boundary_snapshots[min(boundary_snapshots)]
 
         tracker_extra = {
             "prompt_tokens": request.num_prompt_tokens,
@@ -201,7 +246,7 @@ def run_specprefill_draft_scoring(
             importance, used_cache = score_tokens(
                 draft_model,
                 tokens_to_score,
-                prefill_step_size=prefill_step_size,
+                prefill_step_size=scoring_step,
                 existing_cache=draft_cache,
                 progress_callback=report_score_progress,
             )
@@ -226,6 +271,7 @@ def run_specprefill_draft_scoring(
                 "draft boundary "
                 + ",".join(str(tc) for tc in sorted(boundary_snapshots))
             )
+        log_extra.append(f"draft extractions {extraction_count}")
         log_extra.append(
             f"prompt {request.num_prompt_tokens} = system "
             f"{request.specprefill_system_end} + conv "

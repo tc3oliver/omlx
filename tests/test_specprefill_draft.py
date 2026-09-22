@@ -268,16 +268,33 @@ class _RecurrentLayer:
     """Stands in for a non-sliceable (GDN/ArraysCache) layer."""
 
 
-class KVCache:  # noqa: N801 - name is the sliceability signal
+class KVCache:  # noqa: N801 - the class name is the sliceability signal
     """Stands in for a sliceable attention layer, matched by class name."""
 
 
-def test_boundary_snapshots_are_captured_and_passed_to_store():
-    """A draft store carries real recurrent state at each block boundary.
+def test_last_reachable_boundary_picks_the_final_reported_chunk():
+    # _prefill_draft reports cached_len + j*step, then m-1, then m.
+    assert draft_workflow._last_reachable_boundary(0, 13423, 2048, 1024) == 12288
+    assert draft_workflow._last_reachable_boundary(4096, 13423, 2048, 1024) == 12288
 
-    Without this the only state the draft ever holds sits past the trailing
-    partial block that store_cache skips, so every stored block keeps a
-    placeholder for each recurrent layer and no prefix is restorable.
+
+def test_last_reachable_boundary_is_none_when_suffix_fits_one_chunk():
+    # 14336 restored, 16368 to score: the single 2032-token chunk crosses no
+    # reported boundary, so nothing new is publishable at this step.
+    assert draft_workflow._last_reachable_boundary(14336, 16368, 2048, 1024) is None
+    # Chunking on the block size makes the next full block reachable.
+    assert draft_workflow._last_reachable_boundary(14336, 16368, 1024, 1024) == 15360
+
+
+def test_last_reachable_boundary_accepts_an_aligned_total():
+    assert draft_workflow._last_reachable_boundary(0, 16384, 2048, 1024) == 16384
+
+
+def test_boundary_snapshot_is_captured_once_and_passed_to_store():
+    """One extraction per scoring, at the only boundary worth publishing.
+
+    Extracting at every block boundary and keeping the last one cost a full
+    state extraction per block and showed up directly as scoring wall time.
     """
     request, plan = _request_and_plan()
     block_table = SimpleNamespace(num_tokens=3)
@@ -292,9 +309,9 @@ def test_boundary_snapshots_are_captured_and_passed_to_store():
 
     def score_tokens(model: Any, tokens: list[int], **kwargs: Any) -> tuple[Any, Any]:
         report = kwargs["progress_callback"]
-        # _prefill_draft reports each chunk twice: once before the eval with
-        # the old count, once after with the new one.
-        for processed in (0, 4, 4, 8, 8, 12, 12):
+        # cached_len 3, n_to_score 16, step 4: reported positions are
+        # 3, 7, 11, 15 (chunks), then 18-1 clipped, then 16.
+        for processed in (3, 7, 7, 11, 11, 15, 15, 16):
             report(processed, plan.n_to_score, "scoring")
         report(plan.n_to_score, plan.n_to_score, "lookahead")
         return mx.zeros(plan.n_to_score), reconstructed_cache
@@ -307,31 +324,35 @@ def test_boundary_snapshots_are_captured_and_passed_to_store():
         extract_cache_states=extract_cache_states,
     )
 
-    # Sliceable layers are re-sliced from the live cache at store time, so
-    # they are nulled here rather than pinning the growing KV.
-    assert seen_snapshot_caches
-    assert all(snap == [recurrent, None] for snap in seen_snapshot_caches[:-1])
+    # Boundary captures null the sliceable layers, so they are the calls
+    # carrying a None; the remaining call is the pre-existing store-time
+    # extraction of the whole cache. Exactly one boundary capture.
+    boundary_calls = [call for call in seen_snapshot_caches if None in call]
+    assert boundary_calls == [[recurrent, None]]
+    assert seen_snapshot_caches[-1] == [recurrent, sliceable]
 
     passed = draft_cache.store_boundary_snapshots[-1]
     assert passed is not None
-    # Only the newest boundary is retained, and it is block-aligned.
-    assert list(passed) == [12]
-    assert all(tc % draft_cache.block_size == 0 for tc in passed)
-    assert passed[12] == [{"state": "recurrent"}, None]
+    assert list(passed) == [16]
+    assert passed[16] == [{"state": "recurrent"}, None]
 
 
-def test_boundary_snapshots_are_not_captured_off_block_boundaries():
+def test_boundary_capture_ignores_unreported_positions():
     request, plan = _request_and_plan()
     block_table = SimpleNamespace(num_tokens=3)
     reconstructed_cache = [_RecurrentLayer()]
-    draft_cache = _DraftCache(block_table, reconstructed_cache, block_size=8)
+    draft_cache = _DraftCache(block_table, reconstructed_cache, block_size=4)
+    extractions = 0
 
     def extract_cache_states(cache: list[Any]) -> tuple[list[dict[str, Any]], Any]:
+        nonlocal extractions
+        if None in cache:  # a boundary capture, not the store-time extraction
+            extractions += 1
         return [{"state": "recurrent"}], None
 
     def score_tokens(model: Any, tokens: list[int], **kwargs: Any) -> tuple[Any, Any]:
         report = kwargs["progress_callback"]
-        for processed in (3, 5, 7, 9):  # none divisible by 8
+        for processed in (4, 8, 12):  # aligned, but never the chosen target
             report(processed, plan.n_to_score, "scoring")
         return mx.zeros(plan.n_to_score), reconstructed_cache
 
@@ -343,6 +364,5 @@ def test_boundary_snapshots_are_not_captured_off_block_boundaries():
         extract_cache_states=extract_cache_states,
     )
 
-    # No aligned boundary was reached, so the store falls back to today's
-    # behaviour rather than committing state at an unaligned point.
+    assert extractions == 0
     assert draft_cache.store_boundary_snapshots[-1] is None
