@@ -5786,6 +5786,97 @@ def test_coarse_draft_head_splits_qwen4_logits_source_from_chain_hidden():
     assert mx.argmax(exact).item() in ids.tolist()[0]
 
 
+def test_coarse_draft_head_greedy_token_is_the_exact_argmax_of_its_candidates():
+    class Language(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.args = SimpleNamespace(tie_word_embeddings=False)
+            self.mtp = nn.Module()
+            self.mtp.fc = nn.Linear(256, 128, bias=False)
+            self.lm_head = nn.QuantizedLinear(256, 1 << 16, bias=False, bits=8)
+
+        def mtp_forward(self):
+            pass
+
+    Language.mtp_forward._omlx_lm_head_logits = True
+    mx.random.seed(12)
+    lang = Language()
+    lang.mtp.fc.weight = lang.mtp.fc.weight.astype(mx.bfloat16)
+    head = bg._coarse_draft_head(lang, quantize_fc=False)
+    assert type(lang.mtp.fc) is nn.Linear
+    h = mx.random.normal((1, 1, 256))
+    ids, exact = head.rescored(h)
+    token = head.greedy_token(h)
+    assert token.shape == (1,)
+    assert token.item() == ids.tolist()[0][mx.argmax(exact, axis=-1).item()]
+    full = mx.argmax(lang.lm_head(h[:, -1, :]), axis=-1).item()
+    assert full in ids.tolist()[0]
+    assert token.item() == full
+
+
+def _greedy_coarse_model(vocab=256):
+    from mlx_lm.models.qwen3_5 import TextModel, TextModelArgs
+
+    from omlx.patches.mlx_lm_mtp import qwen35_model
+    from test_mtp_prompt_priming import TINY_CONFIG
+
+    qwen35_model.apply()
+    mlx_lm_mtp.set_mtp_active(True)
+    mx.random.seed(31)
+    model = TextModel(
+        TextModelArgs.from_dict(
+            dict(
+                TINY_CONFIG,
+                hidden_size=128,
+                tie_word_embeddings=False,
+                vocab_size=vocab,
+            )
+        )
+    )
+    model.lm_head = nn.QuantizedLinear.from_linear(model.lm_head, 64, 8)
+    mx.eval(model.parameters())
+    return model
+
+
+@pytest.mark.parametrize("procs", [False, True])
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_greedy_chain_takes_the_coarse_head_only_when_opted_in(
+    monkeypatch, switch, procs
+):
+    """Greedy drafts equal the full-head argmax chain; processors and the default keep the full head."""
+    monkeypatch.setattr(bg, "_COARSE_MIN_VOCAB", 0)
+    monkeypatch.setattr(bg, "_COARSE_CANDIDATES", 256)  # whole vocab: exact argmax
+    model = _greedy_coarse_model()
+    sampler = lambda lp: mx.argmax(lp, -1)  # noqa: E731
+    sampler.temp = 0.0
+
+    def run(env):
+        monkeypatch.setenv(bg._GREEDY_COARSE_ENV, env)
+        state = bg._MtpState(uid=0, mtp_cache=model.make_mtp_cache())
+        state.depth = 3
+        row = SimpleNamespace(
+            model=model,
+            samplers=[sampler],
+            logits_processors=[[lambda toks, logits: logits]] if procs else None,
+        )
+        mx.random.seed(5)
+        hidden = mx.random.normal((1, 2, 128))
+        tokens = mx.array([7, 9], dtype=mx.uint32)
+        bg._COARSE_HEADS.clear()
+        bg._chain_next_drafts(row, state, hidden, tokens, mx.array([1, 2, 3]))
+        return state, len(bg._COARSE_HEADS)
+
+    base, built_base = run("0")
+    other, built_other = run(switch)
+    assert built_base == 0
+    assert built_other == (1 if switch == "1" and not procs else 0)
+    assert mx.array_equal(base.drafts, other.drafts)
+    if built_other:
+        assert other.draft_lps == [] and len(other.draft_accept_lps) == 0
+    else:
+        assert len(other.draft_lps) == len(base.draft_lps) > 0
+
+
 @pytest.mark.parametrize("raised", [True, False])
 def test_spec_command_buffers_restore_caps_after_the_step(monkeypatch, raised):
     """Speculative steps raise MLX's buffer caps where measured and always restore them."""
