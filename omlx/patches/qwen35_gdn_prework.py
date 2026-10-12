@@ -2313,3 +2313,119 @@ def apply_qwen35_gdn_prework_patch() -> bool:
     _PATCHED = True
     logger.info("Qwen fused GDN prework patch applied")
     return True
+
+
+_MLX_LM_PREWORK_WARNED = False
+_MLX_LM_PREWORK_MIN_ROWS = 2
+_MLX_LM_PREWORK_MAX_ROWS = 9
+
+
+def _mlx_lm_prework_eligible(layer, qkv, conv_state, ssm_mask, lengths) -> bool:
+    return (
+        not layer.training
+        and ssm_mask is None
+        and lengths is None
+        and _MLX_LM_PREWORK_MIN_ROWS <= qkv.shape[1] <= _MLX_LM_PREWORK_MAX_ROWS
+        and qkv.dtype in (mx.bfloat16, mx.float16)
+        and mx.default_device() == mx.gpu
+        and layer.conv_kernel_size == 4
+        and layer.head_k_dim == 128
+        and layer.head_v_dim == 128
+        and layer.conv_dim
+        == 2 * layer.num_k_heads * layer.head_k_dim
+        + layer.num_v_heads * layer.head_v_dim
+        and getattr(layer.conv1d, "bias", None) is None
+        and layer.conv1d.weight.dtype == qkv.dtype
+        and layer.conv1d.weight.shape == (layer.conv_dim, 4, 1)
+        and conv_state.shape == (qkv.shape[0], 3, layer.conv_dim)
+        and conv_state.dtype == qkv.dtype
+    )
+
+
+def apply_qwen35_mlx_lm_gdn_prework_patch() -> bool:
+    """Fuse the verify-width GDN prework of mlx-lm Qwen3.5 ``GatedDeltaNet``.
+
+    Wraps ``GatedDeltaNet._process_chunk`` (installed by the MTP model patch),
+    which is the one place the MTP verify window and its rollback replay run
+    conv + SiLU + split + q/k norm. ``n_confirmed`` handling, cache writes and
+    the recurrence stay in the caller; any shape, dtype or cache mismatch, or a
+    kernel failure, delegates to the wrapped method unchanged.
+    """
+    if not mx.metal.is_available():
+        return False
+    try:
+        from mlx_lm.models import qwen3_5 as q35
+    except ImportError:
+        return False
+    cls = q35.GatedDeltaNet
+    original = getattr(cls, "_process_chunk", None)
+    if original is None:
+        return False
+    if getattr(original, "_omlx_gdn_prework_mlx_lm", False):
+        return True
+    from mlx_lm.models.gated_delta import gated_delta_update
+
+    scales = {
+        dtype: (mx.array(128**-1, dtype=dtype), mx.array(128**-0.5, dtype=dtype))
+        for dtype in (mx.bfloat16, mx.float16)
+    }
+
+    def _process_chunk(
+        self,
+        qkv_chunk,
+        a_chunk,
+        b_chunk,
+        conv_state,
+        ssm_state,
+        ssm_mask=None,
+        lengths=None,
+    ):
+        if type(self) is not cls or not _mlx_lm_prework_eligible(
+            self, qkv_chunk, conv_state, ssm_mask, lengths
+        ):
+            return original(
+                self, qkv_chunk, a_chunk, b_chunk, conv_state, ssm_state, ssm_mask,
+                lengths=lengths,
+            )
+        try:
+            q_scale, k_scale = scales[qkv_chunk.dtype]
+            q, k, v, new_conv_state = gdn_prework_fused(
+                qkv_chunk,
+                conv_state,
+                self.conv1d.weight,
+                q_scale,
+                k_scale,
+                self.num_k_heads,
+                self.num_v_heads,
+                self.head_k_dim,
+                self.head_v_dim,
+            )
+        except Exception:
+            global _MLX_LM_PREWORK_WARNED
+            if not _MLX_LM_PREWORK_WARNED:
+                _MLX_LM_PREWORK_WARNED = True
+                logger.warning(
+                    "mlx-lm GDN fused prework failed; using stock path", exc_info=True
+                )
+            return original(
+                self, qkv_chunk, a_chunk, b_chunk, conv_state, ssm_state, ssm_mask,
+                lengths=lengths,
+            )
+        out, new_ssm_state = gated_delta_update(
+            q,
+            k,
+            v,
+            a_chunk,
+            b_chunk,
+            self.A_log,
+            self.dt_bias,
+            ssm_state,
+            ssm_mask,
+            use_kernel=not self.training,
+        )
+        return out, new_conv_state, new_ssm_state
+
+    _process_chunk._omlx_gdn_prework_mlx_lm = True
+    cls._process_chunk = _process_chunk
+    logger.info("mlx-lm Qwen3.5 fused GDN verify prework patch applied")
+    return True

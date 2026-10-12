@@ -694,6 +694,18 @@ class BatchedEngine(BaseEngine):
             except Exception:
                 logger.debug("qwen3_5 ragged decode patch not applied", exc_info=True)
 
+        # Qwen3.5/3.6 MTP verify-width GDN prework -> one fused Metal launch,
+        # bit-exact to the stock chain. Gated per layer; anything else falls
+        # through to stock mlx-lm.
+        try:
+            from ..patches.qwen35_gdn_prework import (
+                apply_qwen35_mlx_lm_gdn_prework_patch,
+            )
+
+            apply_qwen35_mlx_lm_gdn_prework_patch()
+        except Exception:
+            logger.debug("Qwen mlx-lm GDN prework patch not applied", exc_info=True)
+
         # Create engine config (copy to avoid mutating the shared instance)
         scheduler_config = (
             copy.copy(self._scheduler_config)
