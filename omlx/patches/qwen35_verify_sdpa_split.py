@@ -51,21 +51,22 @@ from .qwen35_verify_qmm import is_row_exact_armed
 logger = logging.getLogger(__name__)
 
 _PATCHED = False
-_ENGAGED_LOGGED: set[int] = set()
+_ENGAGED_LOGGED: set[tuple[int, str]] = set()
 
 # MLX fast::ScaledDotProductAttention routes to the vector kernel only while
 # q_len * gqa_factor <= 32; wider blocks fall to the composed unfused path.
 _VECTOR_ROW_BUDGET = 32
 
 
-def _log_engaged(q_len: int) -> None:
+def _log_engaged(q_len: int, cache_kind: str = "") -> None:
     # One log per width; a single one-shot log would only witness the first
     # width and hide whether deeper chains route.
-    if q_len not in _ENGAGED_LOGGED:
-        _ENGAGED_LOGGED.add(q_len)
+    if (q_len, cache_kind) not in _ENGAGED_LOGGED:
+        _ENGAGED_LOGGED.add((q_len, cache_kind))
         logger.info(
-            "[verify-split] hd-256 causal vector attention engaged (q_len=%d)",
+            "[verify-split] hd-256 causal vector attention engaged (q_len=%d%s)",
             q_len,
+            f", {cache_kind}" if cache_kind else "",
         )
 
 
@@ -978,13 +979,34 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
 _LM_PATCHED = False
 
 
+def _unpadded_batch1(cache, mask, queries, keys) -> bool:
+    """A batch-1 ``BatchKVCache`` without left padding, whose array mask is plain causal.
+
+    ``BatchKVCache.make_mask`` always builds an array; with zero padding it
+    equals the bottom-right causal mask the split kernels apply.
+    """
+    left_padding = getattr(cache, "left_padding", None)
+    if left_padding is None or getattr(mask, "ndim", None) != 4:
+        return False
+    if mask.shape[0] != 1 or mask.shape[-2:] != (queries.shape[-2], keys.shape[-2]):
+        return False
+    # Memoized per array: filter/prepare/extend swap left_padding, so a stale
+    # verdict is never reused.
+    memo = getattr(cache, "_omlx_unpadded", None)
+    if memo is None or memo[0] is not left_padding:
+        memo = (left_padding, max(left_padding.tolist()) == 0)
+        cache._omlx_unpadded = memo
+    return memo[1]
+
+
 def apply_qwen35_verify_sdpa_split_lm_patch() -> bool:
     """Same verify-width routing for mlx-lm's Qwen3.5/3.6 attention.
 
     mlx-lm calls its module-level ``scaled_dot_product_attention`` right after
-    ``update_and_fetch``, so that name is the seam. Only a plain batch-1
-    ``KVCache`` with a causal mask is claimed; anything else, and any failure,
-    goes to the previous function. Install after the fa256 patch, which only
+    ``update_and_fetch``, so that name is the seam. Only a batch-1 ``KVCache``
+    with a causal mask, or an unpadded batch-1 ``BatchKVCache`` (what the
+    BatchGenerator hands the MTP verify) is claimed; anything else, and any
+    failure, goes to the previous function. Install after the fa256 patch, which only
     rewrites modules still holding the unpatched function.
     """
     global _LM_PATCHED
@@ -995,7 +1017,7 @@ def apply_qwen35_verify_sdpa_split_lm_patch() -> bool:
 
     try:
         from mlx_lm.models import qwen3_next
-        from mlx_lm.models.cache import KVCache
+        from mlx_lm.models.cache import BatchKVCache, KVCache
     except ImportError:
         return False
 
@@ -1007,16 +1029,19 @@ def apply_qwen35_verify_sdpa_split_lm_patch() -> bool:
     def patched_sdpa(
         queries, keys, values, cache=None, scale=1.0, mask=None, **kwargs
     ):
-        if (
-            type(cache) is KVCache
-            and not kwargs.get("sinks")
-            and (mask is None or (isinstance(mask, str) and mask == "causal"))
-        ):
+        kind = type(cache)
+        if kwargs.get("sinks") or kind not in (KVCache, BatchKVCache):
+            claim = False
+        elif kind is KVCache:
+            claim = mask is None or (isinstance(mask, str) and mask == "causal")
+        else:
+            claim = _unpadded_batch1(cache, mask, queries, keys)
+        if claim:
             limit = _eligible(queries, keys, cache)
             if limit:
                 try:
                     out = _split_causal_sdpa(queries, keys, values, scale, limit)
-                    _log_engaged(queries.shape[-2])
+                    _log_engaged(queries.shape[-2], kind.__name__)
                     return out
                 except Exception:
                     logger.warning(

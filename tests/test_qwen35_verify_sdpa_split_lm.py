@@ -94,3 +94,48 @@ def test_install_is_idempotent(installed):
     patched, _, _ = installed
     assert split.apply_qwen35_verify_sdpa_split_lm_patch()
     assert qwen3_next.scaled_dot_product_attention is patched
+
+
+def _batch_cache_step(left_padding, q_len, kv_len):
+    """Mimic Qwen3NextAttention on a BatchKVCache: mask first, then update."""
+    b = len(left_padding)
+    cache = BatchKVCache(left_padding)
+    q, k, v = _qkv(q_len, kv_len, b=b)
+    cache.update_and_fetch(k[:, :, : kv_len - q_len], v[:, :, : kv_len - q_len])
+    mask = cache.make_mask(q_len)
+    keys, values = cache.update_and_fetch(k[:, :, kv_len - q_len :], v[:, :, kv_len - q_len :])
+    return cache, q, keys, values, mask
+
+
+def test_unpadded_batch_cache_engages_and_matches_mask(installed, monkeypatch):
+    patched, calls, _ = installed
+    cache, q, k, v, mask = _batch_cache_step([0], 4, 64)
+    assert mask.ndim == 4
+    split_calls = []
+    real = split._split_causal_sdpa
+    monkeypatch.setattr(
+        split, "_split_causal_sdpa", lambda *a: split_calls.append(1) or real(*a)
+    )
+    scale = HD**-0.5
+    got = patched(q, k, v, cache=cache, scale=scale, mask=mask)
+    ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+    assert split_calls and not calls
+    assert mx.abs(got.astype(mx.float32) - ref.astype(mx.float32)).max().item() < 2e-2
+
+
+@pytest.mark.parametrize("left_padding", [[3], [0, 0], [0, 2]])
+def test_padded_or_multirow_batch_cache_delegates(installed, left_padding):
+    patched, calls, _ = installed
+    cache, q, k, v, mask = _batch_cache_step(left_padding, 4, 64)
+    patched(q, k, v, cache=cache, scale=0.1, mask=mask)
+    assert len(calls) == 1
+
+
+def test_padding_verdict_follows_left_padding_array(installed):
+    patched, calls, _ = installed
+    cache, q, k, v, mask = _batch_cache_step([0], 4, 64)
+    patched(q, k, v, cache=cache, scale=0.1, mask=mask)
+    assert not calls
+    cache.left_padding = mx.array([2])
+    patched(q, k, v, cache=cache, scale=0.1, mask=mask)
+    assert len(calls) == 1
