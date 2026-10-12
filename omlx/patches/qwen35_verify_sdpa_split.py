@@ -905,6 +905,26 @@ def _eligible(queries, keys, cache) -> int:
     return limit
 
 
+def _split_causal_sdpa(queries, keys, values, scale, limit):
+    q_len = queries.shape[-2]
+    wide_from = min(limit + 1, _WIDE_MIN_ROWS)
+    if is_row_exact_armed():
+        # MLX's vector kernel scores each query row exactly like a one-row
+        # decode call on the same kernel plan; the tile kernels below round
+        # probabilities differently.
+        return _row_exact_causal_sdpa(queries, keys, values, scale, limit)
+    if (
+        q_len <= _WIDE_MAX_ROWS
+        and keys.shape[-2] >= _GQA_MIN_KEYS
+        and queries.shape[1] // keys.shape[1] <= _GQA_MAX_GROUP
+        and _gqa_ready()
+    ):
+        return _gqa_causal_sdpa(queries, keys, values, scale)
+    if wide_from <= q_len <= _WIDE_MAX_ROWS and keys.shape[-2] >= 8:
+        return _wide_causal_sdpa(queries, keys, values, scale)
+    return _chunked_causal_sdpa(queries, keys, values, scale, limit)
+
+
 def apply_qwen35_verify_sdpa_split_patch() -> bool:
     global _PATCHED
     if _PATCHED:
@@ -937,25 +957,7 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
             limit = _eligible(queries, keys, cache)
             if limit and getattr(cache, "left_padding", None) is None:
                 try:
-                    q_len = queries.shape[-2]
-                    wide_from = min(limit + 1, _WIDE_MIN_ROWS)
-                    if is_row_exact_armed():
-                        # MLX's vector kernel scores each query row exactly
-                        # like a one-row decode call on the same kernel plan;
-                        # the tile kernels below round probabilities
-                        # differently.
-                        out = _row_exact_causal_sdpa(queries, keys, values, scale, limit)
-                    elif (
-                        q_len <= _WIDE_MAX_ROWS
-                        and keys.shape[-2] >= _GQA_MIN_KEYS
-                        and queries.shape[1] // keys.shape[1] <= _GQA_MAX_GROUP
-                        and _gqa_ready()
-                    ):
-                        out = _gqa_causal_sdpa(queries, keys, values, scale)
-                    elif wide_from <= q_len <= _WIDE_MAX_ROWS and keys.shape[-2] >= 8:
-                        out = _wide_causal_sdpa(queries, keys, values, scale)
-                    else:
-                        out = _chunked_causal_sdpa(queries, keys, values, scale, limit)
+                    out = _split_causal_sdpa(queries, keys, values, scale, limit)
                     _log_engaged(queries.shape[-2])
                     return out
                 except Exception:
@@ -970,4 +972,62 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
     q35_lang._qwen3_5_left_padded_attention = patched_target_verify_attention
     _PATCHED = True
     logger.info("Qwen3.5/3.6 verify-width causal vector attention patch applied")
+    return True
+
+
+_LM_PATCHED = False
+
+
+def apply_qwen35_verify_sdpa_split_lm_patch() -> bool:
+    """Same verify-width routing for mlx-lm's Qwen3.5/3.6 attention.
+
+    mlx-lm calls its module-level ``scaled_dot_product_attention`` right after
+    ``update_and_fetch``, so that name is the seam. Only a plain batch-1
+    ``KVCache`` with a causal mask is claimed; anything else, and any failure,
+    goes to the previous function. Install after the fa256 patch, which only
+    rewrites modules still holding the unpatched function.
+    """
+    global _LM_PATCHED
+    if _LM_PATCHED:
+        return True
+    if not mx.metal.is_available():
+        return False
+
+    try:
+        from mlx_lm.models import qwen3_next
+        from mlx_lm.models.cache import KVCache
+    except ImportError:
+        return False
+
+    original = getattr(qwen3_next, "scaled_dot_product_attention", None)
+    if original is None:
+        logger.debug("verify-split: mlx-lm attention seam not found; patch skipped")
+        return False
+
+    def patched_sdpa(
+        queries, keys, values, cache=None, scale=1.0, mask=None, **kwargs
+    ):
+        if (
+            type(cache) is KVCache
+            and not kwargs.get("sinks")
+            and (mask is None or (isinstance(mask, str) and mask == "causal"))
+        ):
+            limit = _eligible(queries, keys, cache)
+            if limit:
+                try:
+                    out = _split_causal_sdpa(queries, keys, values, scale, limit)
+                    _log_engaged(queries.shape[-2])
+                    return out
+                except Exception:
+                    logger.warning(
+                        "verify-split attention failed; falling back",
+                        exc_info=True,
+                    )
+        return original(
+            queries, keys, values, cache=cache, scale=scale, mask=mask, **kwargs
+        )
+
+    qwen3_next.scaled_dot_product_attention = patched_sdpa
+    _LM_PATCHED = True
+    logger.info("Qwen3.5/3.6 mlx-lm verify-width causal vector attention patch applied")
     return True

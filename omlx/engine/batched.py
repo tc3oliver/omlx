@@ -487,6 +487,18 @@ class BatchedEngine(BaseEngine):
             except Exception:
                 logger.debug("Qwen FA-256 steel patch not applied", exc_info=True)
 
+        # Qwen3.5/3.6 verify-width (MTP target-verify) attention -> chunked
+        # causal vector-kernel calls. Gated in the patch to batch-1 dense
+        # KVCache; everything else falls through.
+        try:
+            from ..patches.qwen35_verify_sdpa_split import (
+                apply_qwen35_verify_sdpa_split_lm_patch,
+            )
+
+            apply_qwen35_verify_sdpa_split_lm_patch()
+        except Exception:
+            logger.debug("Qwen verify attention patch not applied", exc_info=True)
+
         # Qwen3.5/3.6 q4 prefill linears -> native qmm tile tuned for long
         # batches. Strictly gated in the patch; decode and unsupported linears
         # fall through.
