@@ -921,6 +921,8 @@ def sg8_swiglu_eligible(gate, up, x) -> bool:
 
     if not (
         _is_armed()
+        # Width-stable verify pads each projection to _VERIFY_ROWS instead.
+        and not is_width_stable_armed()
         and isinstance(gate, nn.QuantizedLinear)
         and isinstance(up, nn.QuantizedLinear)
         and x.ndim == 3
@@ -1178,6 +1180,7 @@ def sg8_group_eligible(linears, x) -> bool:
 
     if not (
         _is_armed()
+        and not is_width_stable_armed()
         and len(linears) > 1
         and x.ndim == 3
         and x.dtype in (mx.bfloat16, mx.float16)
