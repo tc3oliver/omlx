@@ -1259,6 +1259,16 @@ def vk_group_sg8(x2, linears, sums=None):
     )
 
 
+def _width_stable_padded(x):
+    """``x`` padded to ``_VERIFY_ROWS`` rows under width-stable verify, else None."""
+    import mlx.core as mx
+
+    batch, length, K = x.shape
+    if batch != 1 or length >= _VERIFY_ROWS or not is_width_stable_armed():
+        return None
+    return mx.concatenate([x, mx.zeros((1, _VERIFY_ROWS - length, K), dtype=x.dtype)], axis=1)
+
+
 def _patch_verify_grouped_linears() -> None:
     """Serve the verifier's same-input projection tuples in one sg8 launch."""
     try:
@@ -1273,6 +1283,9 @@ def _patch_verify_grouped_linears() -> None:
 
     def _linears(self, linears, x):
         linears = tuple(linears)
+        padded = _width_stable_padded(x)
+        if padded is not None:
+            return tuple(out[:, : x.shape[1]] for out in _linears(self, linears, padded))
         if sg8_group_eligible(linears, x):
             batch, length, K = x.shape
             outs = vk_group_sg8(
@@ -1298,6 +1311,9 @@ def _patch_verify_swiglu() -> None:
         return
 
     def _feed_forward(self, feed_forward, x):
+        padded = _width_stable_padded(x)
+        if padded is not None:
+            return _feed_forward(self, feed_forward, padded)[:, : x.shape[1]]
         gate = getattr(feed_forward, "gate_proj", None)
         up = getattr(feed_forward, "up_proj", None)
         down = getattr(feed_forward, "down_proj", None)
