@@ -5877,6 +5877,67 @@ def test_greedy_chain_takes_the_coarse_head_only_when_opted_in(
         assert len(other.draft_lps) == len(base.draft_lps) > 0
 
 
+def _generate_with_logprobs(model, prompts, limit):
+    bg.apply()
+    cache_rollback.apply()
+    gen = BatchGenerator(
+        model,
+        sampler=lambda lp: mx.argmax(lp, -1),
+        prefill_batch_size=len(prompts),
+        max_tokens=limit,
+    )
+    tokens = {uid: [] for uid in gen.insert(prompts, max_tokens=[limit] * len(prompts))}
+    logprobs = {uid: [] for uid in tokens}
+    done = set()
+    try:
+        for _ in range(200):
+            _, responses = gen.next()
+            for r in responses:
+                tokens[r.uid].append(r.token)
+                logprobs[r.uid].append(float(r.logprobs[r.token].item()))
+                if r.finish_reason:
+                    done.add(r.uid)
+            if len(done) == len(prompts):
+                break
+    finally:
+        gen.close()
+    return tokens, logprobs
+
+
+@pytest.mark.parametrize("depth", [2, 5])
+@pytest.mark.parametrize("candidates", [256, 4])
+def test_greedy_coarse_drafts_leave_output_and_logprobs_unchanged(
+    monkeypatch, candidates, depth
+):
+    """Whatever the coarse head proposes, verification yields the MTP-off greedy stream and its log-probabilities."""
+    previous_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        monkeypatch.setattr(bg, "_COARSE_MIN_VOCAB", 0)
+        monkeypatch.setattr(bg, "_COARSE_CANDIDATES", candidates)
+        model = _greedy_coarse_model()
+        model._omlx_mtp_chain = True
+        model._omlx_mtp_depth = depth
+        prompts = [[3, 5, 7, 11], [2, 4, 6]]
+
+        def run(mtp, coarse):
+            model._omlx_mtp_decode_enabled = mtp
+            monkeypatch.setenv(bg._GREEDY_COARSE_ENV, "1" if coarse else "0")
+            bg._COARSE_HEADS.clear()
+            out = _generate_with_logprobs(model, prompts, 24)
+            return out, len(bg._COARSE_HEADS)
+
+        (off_tokens, off_lp), _ = run(False, False)
+        (on_tokens, on_lp), built = run(True, True)
+        assert built == 1
+        assert on_tokens == off_tokens
+        for uid in off_lp:
+            assert len(on_lp[uid]) == len(off_lp[uid])
+            assert all(abs(a - b) < 5e-2 for a, b in zip(on_lp[uid], off_lp[uid]))
+    finally:
+        mx.set_default_device(previous_device)
+
+
 @pytest.mark.parametrize("raised", [True, False])
 def test_spec_command_buffers_restore_caps_after_the_step(monkeypatch, raised):
     """Speculative steps raise MLX's buffer caps where measured and always restore them."""
