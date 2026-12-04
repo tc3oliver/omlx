@@ -86,6 +86,9 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..custom_kernels.oqh import fast as oqh_fast
+from ..oqh.modules import OqhAffineSwitchLinear
+from .hy_v4.verify_moe import _gate_up_pair_kernel
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
@@ -642,6 +645,7 @@ class _Plan(NamedTuple):
     topk_kernel: object = None  # gate+up with the router top-k folded in
     topk_blocks: int = 0  # its blocks per row
     topk_width: int = 0  # its gate+up output per row
+    oqh: object = None  # grouped oQh routed experts (_OqhExperts); never folded
 
 
 def _shared_formats(block, hidden: int, dtype: mx.Dtype):
@@ -682,6 +686,105 @@ def _shared_formats(block, hidden: int, dtype: mx.Dtype):
     )
 
 
+class _OqhExperts(NamedTuple):
+    """Grouped oQh routed experts: rotate, paired gate/up, activation+rotate."""
+
+    gate: object  # the module whose rotation the input takes
+    kernel: object
+    operands: tuple  # gate, up: weight, oqh_scales, oqh_biases
+    signs: mx.array
+    block: int
+    order: mx.array  # one token: pair p is already in launch order
+    inter: int
+
+
+def _oqh_ok(layer) -> bool:
+    return (
+        type(layer) is OqhAffineSwitchLinear
+        and layer.bits in _BITS
+        and layer.group_size in _GROUP_SIZES
+        and layer["oqh_scales"].dtype in (mx.bfloat16, mx.float16)
+        and layer["oqh_biases"].dtype == layer["oqh_scales"].dtype
+    )
+
+
+def _oqh_formats(switch_mlp):
+    """``(down format, intermediate, hidden)`` of a grouped oQh switch_mlp
+    the paired kernel serves, or None."""
+    gate, up, down = (switch_mlp.get(n) for n in ("gate_proj", "up_proj", "down_proj"))
+    if not (
+        hasattr(switch_mlp, "oqh_experts")
+        and switch_mlp._oqh_limit is None
+        and all(_oqh_ok(m) for m in (gate, up, down))
+        and gate.bits in (3, 4)
+        and (gate.bits, gate.group_size) == (up.bits, up.group_size)
+        and gate["weight"].shape == up["weight"].shape
+        and gate["oqh_scales"].dtype == down["oqh_scales"].dtype
+    ):
+        return None
+    inter = down["weight"].shape[-1] * 32 // down.bits
+    hidden = down["weight"].shape[1]
+    gu_fmt = _mlx_format(gate, hidden, inter)
+    d_fmt = _mlx_format(down, inter, hidden)
+    # The pair kernel is the qmv_fast one, 2x2 rows per threadgroup.
+    if gu_fmt is None or d_fmt is None or not gu_fmt.fast or inter % 4:
+        return None
+    return d_fmt, inter, hidden
+
+
+def _build_oqh_plan(block, switch_mlp) -> _Plan | None:
+    """Plan for grouped oQh experts. The shared expert stays composed (the
+    paired launch reads the rotated input, the shared expert the plain one)."""
+    found = _oqh_formats(switch_mlp)
+    if found is None:
+        return None
+    d_fmt, inter, hidden = found
+    gate, up, down = (switch_mlp[n] for n in ("gate_proj", "up_proj", "down_proj"))
+    dtype, top_k = gate["oqh_scales"].dtype, block.top_k
+
+    def operands(m):
+        return tuple(_expert_view(m[k]) for k in ("weight", "oqh_scales", "oqh_biases"))
+
+    return _Plan(
+        hidden=hidden,
+        dtype=dtype,
+        top_k=top_k,
+        router_logits=_router_logits(block, hidden, dtype),
+        fold=False,
+        gate_up_kernel=None,
+        gate_up_operands=(),
+        gate_up_template=[],
+        gate_up_grid=(),
+        gate_up_output=(),
+        down_kernel=_down_kernel(d_fmt, None),
+        down_operands=operands(down),
+        down_template=[("T", dtype), ("K", inter), ("N", hidden), ("TOPK", top_k)]
+        + [("NPART", top_k)],
+        down_threadgroup=(32, top_k, 1),
+        oqh=_OqhExperts(
+            gate=gate,
+            kernel=_gate_up_pair_kernel(gate.bits, gate.group_size),
+            operands=operands(gate) + operands(up),
+            signs=down.signs,
+            block=down.block,
+            order=mx.arange(top_k, dtype=mx.uint32),
+            inter=inter,
+        ),
+    )
+
+
+def _router_logits(block, hidden: int, dtype):
+    gate = block.get("gate")
+    if (
+        type(gate) is nn.Linear
+        and "bias" not in gate
+        and gate["weight"].shape[-1] == hidden
+        and gate["weight"].dtype == dtype
+    ):
+        return router_gemv(gate["weight"])
+    return None
+
+
 def _build_plan(block) -> _Plan | None:
     """Kernels and operands for one MoE block, or None outside the layout."""
     from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwiGLU
@@ -692,6 +795,8 @@ def _build_plan(block) -> _Plan | None:
     if type(switch_mlp.get("activation")) is not SwiGLU:
         return None
     gate_up = switch_mlp.get("gate_up_proj")
+    if gate_up is None:
+        return _build_oqh_plan(block, switch_mlp)
     down = switch_mlp.get("down_proj")
     if not (
         _quantized_ok(gate_up, QuantizedSwitchLinear)
@@ -716,15 +821,7 @@ def _build_plan(block) -> _Plan | None:
     )
     down_operands = tuple(_expert_view(down[k]) for k in ("weight", "scales", "biases"))
     shared = _shared_formats(block, hidden, dtype)
-    gate = block.get("gate")
-    router_logits = None
-    if (
-        type(gate) is nn.Linear
-        and "bias" not in gate
-        and gate["weight"].shape[-1] == hidden
-        and gate["weight"].dtype == dtype
-    ):
-        router_logits = router_gemv(gate["weight"])
+    router_logits = _router_logits(block, hidden, dtype)
     rows = _GATE_UP_ROWS * _GATE_UP_SIMDGROUPS
     gate_up_template = [
         ("T", dtype),
@@ -827,11 +924,38 @@ def _down(plan: _Plan, h, indices, scores, shape, shared=None, gate=None):
     )[0]
 
 
+def _oqh_activation(oqh: _OqhExperts, x, indices, top_k: int):
+    """Rotated SwiGLU of the selected oQh experts for one token: the
+    composed path's rotate, gate and up gathers and activation in three
+    launches (rotate, paired gate/up, activation+rotate)."""
+    x = oqh.gate.rotated_input(x)
+    n = oqh.inter
+    pair = oqh.kernel(
+        inputs=[x, *oqh.operands, indices.reshape(-1).astype(mx.uint32), oqh.order],
+        template=[
+            ("T", x.dtype),
+            ("K", x.shape[-1]),
+            ("N", n),
+            ("TOP", top_k),
+            ("COLS", 2),
+            ("GROUPS", 2),
+        ],
+        grid=(64, top_k, n // 4),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(top_k, 2 * n)],
+        output_dtypes=[x.dtype],
+    )[0]
+    return oqh_fast.act_split_had(pair, oqh.signs, oqh.block)
+
+
 def routed_decode(plan: _Plan, x, indices, scores, shared=None, gate=None):
     """``(switch_mlp(x, indices) * scores[..., None]).sum(axis=-2)
     + mx.sigmoid(shared_expert_gate(x)) * shared_expert(x)`` for one token
     in two launches. ``shared`` and ``gate`` are the composed shared expert
     and gate outputs, used only when the plan does not fold them."""
+    if plan.oqh is not None:
+        h = _oqh_activation(plan.oqh, x, indices, plan.top_k)
+        return _down(plan, h, indices, scores, x.shape, shared, gate)
     h = plan.gate_up_kernel(
         inputs=[x, *plan.gate_up_operands, indices, *plan.shared_gate_up_operands],
         template=plan.gate_up_template,

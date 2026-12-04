@@ -10,6 +10,9 @@ import mlx.nn as nn
 import pytest
 
 import omlx.patches.qwen35_moe_routed_decode as routed
+from omlx.custom_kernels.oqh import fast as oqh_fast
+from omlx.oqh.modules import OqhAffineSwitchLinear
+from omlx.oqh.runtime import _install_mlp
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -495,3 +498,87 @@ def test_reload_after_mtp_keeps_the_verify_window(monkeypatch, _patched_block):
     patched = Qwen3_5BatchInvariantForward._feed_forward
     qwen35_moe_router._ensure_vlm_verify_patch()
     assert Qwen3_5BatchInvariantForward._feed_forward is patched
+
+
+# Grouped oQh experts (OqhAffineSwitchLinear, Hadamard-rotated inputs)
+
+HIDDEN, INTER, EXPERTS_OQH, TOP_K = 1024, 512, 32, 8
+needs_oqh = pytest.mark.skipif(
+    not oqh_fast.is_native_available(), reason="requires the oQh native extension"
+)
+
+
+def _oqh(w, bits, group_size, block, seed):
+    mx.random.seed(seed)
+    signs = mx.where(mx.random.uniform(shape=(w.shape[-1] // block, block)) > 0.5, 1.0, -1.0)
+    qw, qs, qb = mx.quantize(w, group_size=group_size, bits=bits, mode="affine")
+    m = OqhAffineSwitchLinear(w.shape[-1], w.shape[-2], w.shape[0], bits, group_size, block)
+    m.weight, m.oqh_scales, m.oqh_biases = qw, qs, qb
+    m.oqh_signs = signs.astype(mx.bfloat16)
+    return m
+
+
+def _oqh_block(down_bits=4, group_size=128, block=128, quantized_shared=True):
+    from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
+
+    mx.random.seed(0)
+    args = SimpleNamespace(
+        hidden_size=HIDDEN,
+        moe_intermediate_size=INTER,
+        shared_expert_intermediate_size=INTER,
+        num_experts=EXPERTS_OQH,
+        num_experts_per_tok=TOP_K,
+        norm_topk_prob=True,
+    )
+    moe = Qwen3_5MoeSparseMoeBlock(args)
+    moe.set_dtype(mx.bfloat16)
+    sm = moe.switch_mlp
+    for name, bits in (("gate_proj", 4), ("up_proj", 4), ("down_proj", down_bits)):
+        w = sm[name].weight.astype(mx.bfloat16)
+        sm[name] = _oqh(w, bits, group_size, block, 1 if name != "down_proj" else 2)
+    if quantized_shared:
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            lin = nn.QuantizedLinear.from_linear(moe.shared_expert[name], 128, 8)
+            moe.shared_expert[name] = lin
+        moe.shared_expert_gate = nn.QuantizedLinear.from_linear(moe.shared_expert_gate, 64, 8)
+    _install_mlp(sm)
+    moe.eval()
+    mx.eval(moe.parameters())
+    return moe
+
+
+@needs_oqh
+@pytest.mark.parametrize("down_bits", [4, 5])
+@pytest.mark.parametrize("block", [128, 256])
+def test_fused_oqh_decode_matches_the_composed_body(down_bits, block, monkeypatch):
+    calls = []
+    fused = routed.routed_decode
+    monkeypatch.setattr(routed, "routed_decode", lambda *a: calls.append(1) or fused(*a))
+    moe = _oqh_block(down_bits=down_bits, block=block)
+    for step in range(6):
+        x = (mx.random.normal((1, 1, HIDDEN)) * (0.5 + step)).astype(mx.bfloat16)
+        plan = routed.routed_decode_plan(moe, x)
+        assert plan is not None and plan.oqh is not None and not plan.fold
+        ref, out = _pair(moe, x)
+        assert _same_bits(ref, out)
+    assert len(calls) == 6
+    assert not routed._DISABLED
+
+
+@needs_oqh
+def test_oqh_plan_follows_replaced_weights():
+    moe = _oqh_block()
+    x = mx.random.normal((1, 1, HIDDEN)).astype(mx.bfloat16)
+    first = routed.routed_decode_plan(moe, x)
+    assert routed.routed_decode_plan(moe, x) is first
+    w = mx.random.normal((EXPERTS_OQH, INTER, HIDDEN)).astype(mx.bfloat16)
+    moe.switch_mlp["gate_proj"] = _oqh(w, 4, 128, 128, 5)
+    assert routed.routed_decode_plan(moe, x) is not first
+
+
+@needs_oqh
+def test_clamped_oqh_activation_keeps_the_composed_body():
+    moe = _oqh_block()
+    x = mx.random.normal((1, 1, HIDDEN)).astype(mx.bfloat16)
+    moe.switch_mlp._oqh_limit = 7.0  # clamped SwiGLU is not this kernel's
+    assert routed.routed_decode_plan(moe, x) is None
