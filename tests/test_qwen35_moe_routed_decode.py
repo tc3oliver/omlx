@@ -502,7 +502,7 @@ def test_reload_after_mtp_keeps_the_verify_window(monkeypatch, _patched_block):
 
 # Grouped oQh experts (OqhAffineSwitchLinear, Hadamard-rotated inputs)
 
-HIDDEN, INTER, EXPERTS_OQH, TOP_K = 1024, 512, 32, 8
+HIDDEN, INTER, EXPERTS_OQH, TOP_K = 1024, 512, 128, 8
 needs_oqh = pytest.mark.skipif(
     not oqh_fast.is_native_available(), reason="requires the oQh native extension"
 )
@@ -514,11 +514,13 @@ def _oqh(w, bits, group_size, block, seed):
     qw, qs, qb = mx.quantize(w, group_size=group_size, bits=bits, mode="affine")
     m = OqhAffineSwitchLinear(w.shape[-1], w.shape[-2], w.shape[0], bits, group_size, block)
     m.weight, m.oqh_scales, m.oqh_biases = qw, qs, qb
-    m.oqh_signs = signs.astype(mx.bfloat16)
+    m.oqh_signs = signs.astype(w.dtype)
     return m
 
 
-def _oqh_block(down_bits=4, group_size=128, block=128, quantized_shared=True):
+def _oqh_block(
+    down_bits=4, group_size=128, block=128, gate_bits=4, dtype=mx.bfloat16, quantized_shared=True
+):
     from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 
     mx.random.seed(0)
@@ -531,10 +533,10 @@ def _oqh_block(down_bits=4, group_size=128, block=128, quantized_shared=True):
         norm_topk_prob=True,
     )
     moe = Qwen3_5MoeSparseMoeBlock(args)
-    moe.set_dtype(mx.bfloat16)
+    moe.set_dtype(dtype)
     sm = moe.switch_mlp
-    for name, bits in (("gate_proj", 4), ("up_proj", 4), ("down_proj", down_bits)):
-        w = sm[name].weight.astype(mx.bfloat16)
+    for name, bits in (("gate_proj", gate_bits), ("up_proj", gate_bits), ("down_proj", down_bits)):
+        w = sm[name].weight.astype(dtype)
         sm[name] = _oqh(w, bits, group_size, block, 1 if name != "down_proj" else 2)
     if quantized_shared:
         for name in ("gate_proj", "up_proj", "down_proj"):
@@ -582,3 +584,40 @@ def test_clamped_oqh_activation_keeps_the_composed_body():
     x = mx.random.normal((1, 1, HIDDEN)).astype(mx.bfloat16)
     moe.switch_mlp._oqh_limit = 7.0  # clamped SwiGLU is not this kernel's
     assert routed.routed_decode_plan(moe, x) is None
+
+
+@needs_oqh
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("group_size", [32, 64, 128])
+@pytest.mark.parametrize("gate_bits", [3, 4])
+@pytest.mark.parametrize("down_bits", [4, 5])
+def test_oqh_verify_window_rows_match_the_composed_one_token_block(
+    down_bits, gate_bits, group_size, dtype, monkeypatch
+):
+    monkeypatch.setattr(routed, "_WINDOW_DISABLED", False)
+    monkeypatch.setattr(routed, "_WINDOW_PROVEN", False)
+    moe = _oqh_block(down_bits, group_size, 128, gate_bits, dtype)
+    for rows in (1, 2, 3, 4, 16):
+        x = (mx.random.normal((1, rows, HIDDEN)) * 0.7).astype(dtype)
+        routed._DISABLED = True
+        ref = mx.concatenate([moe(x[:, r : r + 1]) for r in range(rows)], axis=1)
+        mx.eval(ref)
+        routed._DISABLED = False
+        out = routed.routed_verify_window(moe, x)
+        assert out is not None
+        mx.eval(out)
+        assert _same_bits(ref, out.reshape(ref.shape))
+    assert routed._WINDOW_PROVEN
+
+
+@needs_oqh
+def test_oqh_batched_one_token_decode_takes_the_window_path(monkeypatch):
+    monkeypatch.setattr(routed, "_WINDOW_DISABLED", False)
+    moe = _oqh_block()
+    x = (mx.random.normal((3, 1, HIDDEN)) * 0.7).astype(mx.bfloat16)
+    routed._DISABLED = True
+    ref = mx.concatenate([moe(x[r : r + 1]) for r in range(3)], axis=0)
+    routed._DISABLED = False
+    out = moe(x)
+    mx.eval(ref, out)
+    assert routed._WINDOW_PROVEN and _same_bits(ref, out)
