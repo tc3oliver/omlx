@@ -555,6 +555,66 @@ def _down_window_rows_kernel(routed: _Format):
     )
 
 
+# The shared expert of a grouped oQh block reads the plain input while the routed
+# experts read the rotated one, so its gate+up/SwiGLU and its gate row run as a
+# launch of their own: the shared blocks of _gate_up_kernel with no routed
+# blocks (TOPK = 0, so the output is [NS shared rows, gate row]).
+
+
+_OQH_SHARED_WINDOW_HEAD = _GATE_UP_WINDOW_HEAD.replace(
+    "    const auto rhs_row = rhs + window_row * TOPK;\n", ""
+).replace("    const auto rhs = rhs_row;\n", "")
+
+
+@cache
+def _shared_gate_up_kernel(shared: _Format, gate: _Format, window: bool):
+    header = _COMMON + _format_header("st", shared) + _format_header("gt", gate)
+    head = _OQH_SHARED_WINDOW_HEAD if window else _GATE_UP_HEAD
+    return mx.fast.metal_kernel(
+        name=(
+            f"omlx_qwen35_moe_oqh_shared_gate_up{'_window' if window else ''}"
+            f"_{_name(shared)}_gate_{_name(gate)}"
+        ),
+        input_names=["x", "sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b"],
+        output_names=["y"],
+        header=header,
+        source=head + _GATE_UP_SHARED + ("    }\n" if window else ""),
+    )
+
+
+# The down launch of a grouped oQh block that folds the shared expert: the
+# routed rows come from the activation launch ``x``, the shared rows and gate
+# row from the shared launch ``xs`` (the two are separate buffers).
+_OQH_DOWN_WINDOW_HEAD = _DOWN_WINDOW_HEAD.replace(
+    "const auto x_row = x + window_row * (TOPK * K + KS + 1);",
+    "const auto x_row = x + window_row * (TOPK * K);\n"
+    "    const auto xs_row = xs + window_row * (KS + 1);",
+).replace("const auto x = x_row;", "const auto x = x_row;\n    const auto xs = xs_row;")
+
+
+@cache
+def _oqh_down_kernel(routed: _Format, shared: _Format, window: bool):
+    header = _COMMON + _format_header("rd", routed) + _format_header("sd", shared)
+    source = (
+        (_OQH_DOWN_WINDOW_HEAD if window else _DOWN_HEAD)
+        + _DOWN_SHARED_ROWS.replace("x + TOPK * K", "xs")
+        + _DOWN_TAIL.replace("SHARED_VALUE", "part[TOPK * RPS + int(simd_lid)]").replace(
+            "GATE_VALUE", "xs[KS]"
+        )
+        + ("    }\n" if window else "")
+    )
+    return mx.fast.metal_kernel(
+        name=(
+            f"omlx_qwen35_moe_oqh_down_combine{'_window' if window else ''}"
+            f"_{_name(routed)}_shared_{_name(shared)}"
+        ),
+        input_names=["x", "xs", "w", "scales", "biases", "sd_w", "sd_s", "sd_b", "rhs", "scores"],
+        output_names=["y"],
+        header=header,
+        source=source,
+    )
+
+
 @cache
 def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format):
     """The folded gate+up/SwiGLU launch for every row of a verify window."""
@@ -740,6 +800,24 @@ class _OqhExperts(NamedTuple):
     inter: int
     window_down_kernel: object
     shared_ok: bool  # shared expert and gate run row-exact in a window
+    shared: object = None  # _OqhShared when the shared expert is folded
+
+
+class _OqhShared(NamedTuple):
+    """The shared expert of a grouped oQh block folded into two launches: its
+    gate+up/SwiGLU and gate row (plain input), and the down launch that adds
+    its down rows to the routed combine."""
+
+    width: int
+    gate_up_operands: tuple  # gate_proj, up_proj, shared_expert_gate
+    down_operands: tuple  # down_proj
+    gate_up_kernel: object
+    window_gate_up_kernel: object
+    down_kernel: object
+    window_down_kernel: object
+    template: list  # the shared gate+up launch's, less M
+    down_template: list  # the down launch's, less RPS and M
+    down_threadgroup: tuple
 
 
 def _oqh_ok(layer) -> bool:
@@ -781,8 +859,10 @@ def _oqh_formats(switch_mlp):
 
 
 def _build_oqh_plan(block, switch_mlp) -> _Plan | None:
-    """Plan for grouped oQh experts. The shared expert stays composed (the
-    paired launch reads the rotated input, the shared expert the plain one)."""
+    """Plan for grouped oQh experts. The routed experts read the rotated input
+    and the shared expert the plain one, so a foldable shared expert runs in a
+    launch of its own and inside the down launch (``_OqhShared``); any other
+    shared expert stays composed."""
     found = _oqh_formats(switch_mlp)
     if found is None:
         return None
@@ -793,6 +873,37 @@ def _build_oqh_plan(block, switch_mlp) -> _Plan | None:
     def operands(m):
         return tuple(_expert_view(m[k]) for k in ("weight", "oqh_scales", "oqh_biases"))
 
+    folded = _shared_formats(block, hidden, dtype)
+    shared = None
+    if folded is not None:
+        width, sgu_fmt, sd_fmt, g_fmt, shared_gate_up, shared_down = folded
+        shared = _OqhShared(
+            width=width,
+            gate_up_operands=shared_gate_up,
+            down_operands=shared_down,
+            gate_up_kernel=_shared_gate_up_kernel(sgu_fmt, g_fmt, False),
+            window_gate_up_kernel=_shared_gate_up_kernel(sgu_fmt, g_fmt, True),
+            down_kernel=_oqh_down_kernel(d_fmt, sd_fmt, False),
+            window_down_kernel=_oqh_down_kernel(d_fmt, sd_fmt, True),
+            template=[
+                ("T", dtype),
+                ("K", hidden),
+                ("NI", 1),
+                ("RPS", _GATE_UP_ROWS),
+                ("NSG", _GATE_UP_SIMDGROUPS),
+                ("TOPK", 0),
+                ("NS", width),
+            ],
+            down_template=[
+                ("T", dtype),
+                ("K", inter),
+                ("N", hidden),
+                ("TOPK", top_k),
+                ("KS", width),
+                ("NPART", top_k + 1),
+            ],
+            down_threadgroup=(32, top_k + 1, 1),
+        )
     return _Plan(
         hidden=hidden,
         dtype=dtype,
@@ -818,7 +929,8 @@ def _build_oqh_plan(block, switch_mlp) -> _Plan | None:
             orders={},
             inter=inter,
             window_down_kernel=_down_window_rows_kernel(d_fmt),
-            shared_ok=_shared_formats(block, hidden, dtype) is not None,
+            shared_ok=folded is not None,
+            shared=shared,
         ),
     )
 
@@ -1005,6 +1117,29 @@ def _oqh_activation(oqh: _OqhExperts, x, indices, top_k: int):
     return oqh_fast.act_split_had(pair, oqh.signs, oqh.block)
 
 
+def _oqh_shared_gate_up(plan: _Plan, fold: _OqhShared, x, rows: int | None = None):
+    """The folded shared expert's SwiGLU rows and gate row of the plain input
+    ``x`` (one token, or ``rows`` window rows): [NS + 1] per row."""
+    per_row = _GATE_UP_SIMDGROUPS * (1 + fold.width // (_GATE_UP_ROWS * _GATE_UP_SIMDGROUPS))
+    if rows is None:
+        return fold.gate_up_kernel(
+            inputs=[x, *fold.gate_up_operands],
+            template=fold.template,
+            grid=(32, per_row, 1),
+            threadgroup=(32, _GATE_UP_SIMDGROUPS, 1),
+            output_shapes=[(fold.width + 1,)],
+            output_dtypes=[plan.dtype],
+        )[0]
+    return fold.window_gate_up_kernel(
+        inputs=[x, *fold.gate_up_operands],
+        template=fold.template + [("M", rows)],
+        grid=(32, per_row * rows, 1),
+        threadgroup=(32, _GATE_UP_SIMDGROUPS, 1),
+        output_shapes=[(rows, fold.width + 1)],
+        output_dtypes=[plan.dtype],
+    )[0]
+
+
 def routed_decode(plan: _Plan, x, indices, scores, shared=None, gate=None):
     """``(switch_mlp(x, indices) * scores[..., None]).sum(axis=-2)
     + mx.sigmoid(shared_expert_gate(x)) * shared_expert(x)`` for one token
@@ -1012,7 +1147,25 @@ def routed_decode(plan: _Plan, x, indices, scores, shared=None, gate=None):
     and gate outputs, used only when the plan does not fold them."""
     if plan.oqh is not None:
         h = _oqh_activation(plan.oqh, x, indices, plan.top_k)
-        return _down(plan, h, indices, scores, x.shape, shared, gate)
+        fold = plan.oqh.shared
+        if fold is None:
+            return _down(plan, h, indices, scores, x.shape, shared, gate)
+        rps = _down_rows(1)
+        return fold.down_kernel(
+            inputs=[
+                h,
+                _oqh_shared_gate_up(plan, fold, x),
+                *plan.down_operands,
+                *fold.down_operands,
+                indices,
+                scores,
+            ],
+            template=fold.down_template + [("RPS", rps)],
+            grid=(32, fold.down_threadgroup[1] * plan.hidden // rps, 1),
+            threadgroup=fold.down_threadgroup,
+            output_shapes=[x.shape],
+            output_dtypes=[plan.dtype],
+        )[0]
     h = plan.gate_up_kernel(
         inputs=[x, *plan.gate_up_operands, indices, *plan.shared_gate_up_operands],
         template=plan.gate_up_template,
@@ -1085,18 +1238,36 @@ def routed_window(plan: _Plan, x, indices, scores):
 
 def _oqh_window(block, plan: _Plan, x, indices, scores):
     """``routed_window`` for grouped oQh experts, each row of ``x``
-    ([M, hidden]) running the one-token launches of its own routing. The
-    shared expert and its gate run per row with one-row arithmetic, then the
-    down launch combines all rows."""
+    ([M, hidden]) running the one-token launches of its own routing. A foldable
+    shared expert runs in its own gate+up launch and inside the down launch;
+    otherwise it and its gate run per row with one-row arithmetic."""
+    rows = x.shape[0]
+    fold = plan.oqh.shared
+    rps = _down_rows(rows)
+    if fold is not None:
+        h = _oqh_activation(plan.oqh, x, indices, plan.top_k)
+        return fold.window_down_kernel(
+            inputs=[
+                h,
+                _oqh_shared_gate_up(plan, fold, x, rows),
+                *plan.down_operands,
+                *fold.down_operands,
+                indices.reshape(-1).astype(mx.uint32),
+                scores.reshape(-1),
+            ],
+            template=fold.down_template + [("RPS", rps), ("M", rows)],
+            grid=(32, fold.down_threadgroup[1] * plan.hidden // rps * rows, 1),
+            threadgroup=fold.down_threadgroup,
+            output_shapes=[(rows, plan.hidden)],
+            output_dtypes=[plan.dtype],
+        )[0]
     from mlx_vlm.models.qwen3_5.language import swiglu
 
-    rows = x.shape[0]
     mlp = block["shared_expert"]
     gate_out, up_out = row_exact_linears((mlp["gate_proj"], mlp["up_proj"]), x)
     shared = row_exact_linear(mlp["down_proj"], swiglu(gate_out, up_out))
     gate = row_exact_linear(block["shared_expert_gate"], x)
     h = _oqh_activation(plan.oqh, x, indices, plan.top_k)
-    rps = _down_rows(rows)
     return plan.oqh.window_down_kernel(
         inputs=[
             shared,
@@ -1252,7 +1423,7 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
         if plan is None or not router_eligible(x, self.num_experts):
             return orig_call(self, x)
         shared = shared_gate = None
-        if not plan.fold:
+        if not plan.fold and not (plan.oqh is not None and plan.oqh.shared is not None):
             # Children by item: this runs for every MoE layer of every decode step.
             shared = self["shared_expert"](x)
             shared_gate = self["shared_expert_gate"](x)

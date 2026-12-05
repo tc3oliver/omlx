@@ -730,3 +730,75 @@ def test_oqh_window_needs_a_quantized_shared_expert():
     moe = _oqh_block(quantized_shared=False)
     x = (mx.random.normal((1, 2, HIDDEN)) * 0.7).astype(mx.bfloat16)
     assert routed.routed_verify_window(moe, x) is None
+
+
+# The affine shared expert of a grouped oQh block folds into the routed launches
+
+
+@needs_oqh
+def test_oqh_decode_folds_the_shared_expert(monkeypatch):
+    from mlx_vlm.models.qwen3_5.language import Qwen3_5MLP
+
+    moe = _oqh_block()
+    x = (mx.random.normal((1, 1, HIDDEN)) * 0.7).astype(mx.bfloat16)
+    plan = routed.routed_decode_plan(moe, x)
+    assert plan.oqh.shared is not None and not plan.fold
+    ref, _ = _pair(moe, x)
+
+    def composed_shared_ran(*args):
+        raise AssertionError("the composed shared expert ran")
+
+    monkeypatch.setattr(Qwen3_5MLP, "__call__", composed_shared_ran)
+    routed._DISABLED = False
+    out = moe(x)
+    mx.eval(out)
+    assert _same_bits(ref, out)
+
+
+@needs_oqh
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("down_bits", [4, 5])
+def test_oqh_folded_and_composed_shared_expert_agree(down_bits, dtype, monkeypatch):
+    moe = _oqh_block(down_bits=down_bits, dtype=dtype)
+    x = (mx.random.normal((1, 1, HIDDEN)) * 0.7).astype(dtype)
+    folded = moe(x)
+    mx.eval(folded)
+    assert routed.routed_decode_plan(moe, x).oqh.shared is not None
+    monkeypatch.setattr(routed, "_shared_formats", lambda *a: None)
+    unfolded_moe = _oqh_block(down_bits=down_bits, dtype=dtype)
+    assert routed.routed_decode_plan(unfolded_moe, x).oqh.shared is None
+    unfolded = unfolded_moe(x)
+    mx.eval(unfolded)
+    assert _same_bits(folded, unfolded)
+
+
+@needs_oqh
+def test_oqh_window_folds_the_shared_expert(monkeypatch):
+    monkeypatch.setattr(routed, "_OQH_WINDOW_DISABLED", False)
+    monkeypatch.setattr(routed, "_OQH_WINDOW_PROVEN", False)
+    seen = []
+    shared_launch = routed._oqh_shared_gate_up
+    monkeypatch.setattr(
+        routed, "_oqh_shared_gate_up", lambda *a: seen.append(a[-1]) or shared_launch(*a)
+    )
+    moe = _oqh_block()
+    for rows in (2, 3, 4, 16):
+        x = (mx.random.normal((1, rows, HIDDEN)) * 0.7).astype(mx.bfloat16)
+        routed._DISABLED = True
+        ref = mx.concatenate([moe(x[:, r : r + 1]) for r in range(rows)], axis=1)
+        mx.eval(ref)
+        routed._DISABLED = False
+        out = routed.routed_verify_window(moe, x)
+        mx.eval(out)
+        assert _same_bits(ref, out.reshape(ref.shape))
+    assert seen == [2, 3, 4, 16]
+
+
+@needs_oqh
+def test_oqh_unquantized_shared_expert_keeps_the_composed_decode():
+    moe = _oqh_block(quantized_shared=False)
+    x = (mx.random.normal((1, 1, HIDDEN)) * 0.7).astype(mx.bfloat16)
+    plan = routed.routed_decode_plan(moe, x)
+    assert plan is not None and plan.oqh.shared is None
+    ref, out = _pair(moe, x)
+    assert _same_bits(ref, out)
