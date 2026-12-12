@@ -199,6 +199,21 @@ def _per_row(original, queries, keys, values, pads, scale, tails=None):
     return mx.concatenate(outputs, axis=0)
 
 
+def _drop_stale_decode_pads(cache) -> None:
+    """Forget decode pads that no longer describe the cache's rows.
+
+    mlx-vlm's verifier stores the pads on every layer's cache, but the qwen4_exp
+    forward only refreshes them on the first full-attention layer. After a row
+    joins or leaves, the other layers still carry the old list.
+    """
+    pads = getattr(cache, "_qwen3_5_decode_left_padding", None)
+    if pads is None:
+        return
+    left = getattr(cache, "left_padding", None)
+    if not isinstance(left, mx.array) or list(pads) != left.tolist():
+        delattr(cache, "_qwen3_5_decode_left_padding")
+
+
 def apply_qwen35_padded_row_attention_patch() -> bool:
     global _PATCHED
     if _PATCHED:
@@ -323,6 +338,7 @@ def apply_qwen35_padded_row_attention_patch() -> bool:
                 if out is not None:
                     _log_engaged(len(pads), queries.shape[2])
                     return out
+        _drop_stale_decode_pads(cache)
         return original_attention(
             queries, keys, values, cache=cache, scale=scale, mask=mask
         )
