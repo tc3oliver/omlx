@@ -3497,6 +3497,16 @@ class Scheduler:
                 # boundary_snapshot_store.load() calls with rmtree.
                 if self._boundary_snapshot_store is not None:
                     self._boundary_snapshot_store.cleanup_request(request_id)
+                    # An early store reads its request's snapshots; the cleanup
+                    # at the request's end waited for it, so do it here once the
+                    # request is gone and no finish-time store still reads them.
+                    base_id = request_id.removesuffix(":early")
+                    if (
+                        base_id != request_id
+                        and base_id not in self.requests
+                        and base_id not in self._inflight_store_futures
+                    ):
+                        self._boundary_snapshot_store.cleanup_request(base_id)
                 # Worker no longer holds extracted_cache — pop request from
                 # self.requests and drop the cache buffer references so MLX
                 # arrays can be freed.
@@ -11539,13 +11549,24 @@ class Scheduler:
             and not self._bypass_hot_cache_under_pressure()
         )
 
+    def _early_store_pending(self, request_id: str) -> bool:
+        future = self._inflight_store_futures.get(f"{request_id}:early")
+        return future is not None and not future.done()
+
     def _store_prompt_early(self, request: Request, cache: list[Any]) -> None:
         """Store a finished prefill's prompt now, not when the request ends.
 
-        Without it a request that arrives while this one decodes cannot reuse
-        the prompt head until the whole reply is done.
+        Without it a request waiting on this prefill cannot reuse the prompt
+        head until the whole reply is done. Only worth doing when one waits:
+        the early store commits the request's staged GDN snapshots, so for
+        everyone else it would only move the finish-time store earlier.
         """
-        if not self._early_prompt_store_wanted(request) or not cache:
+        rid = request.request_id
+        if (
+            not self._early_prompt_store_wanted(request)
+            or not cache
+            or not any(w and w[0] == rid for w in self._prefill_donor_waits.values())
+        ):
             return
         tokens = list(request.prompt_token_ids[: _cache_base_sizes(cache)])
         try:
@@ -13170,7 +13191,11 @@ class Scheduler:
         # Drop any boundary snapshot for this request. A store in flight may
         # still read the on-disk snapshots; the async drain removes them.
         self._boundary_cache_snapshots.pop(request_id, None)
-        if self._boundary_snapshot_store is not None and store_future is None:
+        if (
+            self._boundary_snapshot_store is not None
+            and store_future is None
+            and not self._early_store_pending(request_id)
+        ):
             self._boundary_snapshot_store.cleanup_request(request_id)
 
         # Remove from prefill progress tracker.
@@ -14099,12 +14124,14 @@ class Scheduler:
             request = self.waiting[0]
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
-            if self._should_defer_for_cache_freshness(request) and not (
+            if self._should_defer_for_cache_freshness(request):
                 # A request waiting on a prefill must not hold the queue head.
-                self._prefill_donor_waits.get(request.request_id)
-                and self._promote_past_ssd_prefetch()
-            ):
-                break
+                if not (
+                    self._prefill_donor_waits.get(request.request_id)
+                    and self._promote_past_ssd_prefetch()
+                ):
+                    break
+                request = self.waiting[0]
             if (
                 self._should_defer_for_ssd_prefetch(request)
                 and not self._promote_past_ssd_prefetch()
@@ -15731,7 +15758,11 @@ class Scheduler:
             # races the worker's boundary_snapshot_store.load() calls. If
             # an async store_future is in flight, defer cleanup until the
             # worker finishes (handled in _drain_pending_async_removes).
-            if self._boundary_snapshot_store is not None and store_future is None:
+            if (
+                self._boundary_snapshot_store is not None
+                and store_future is None
+                and not self._early_store_pending(request_id)
+            ):
                 self._boundary_snapshot_store.cleanup_request(request_id)
 
             # Track as finished
