@@ -68,6 +68,9 @@ _MAX_VERIFY_WIDTH = MAX_LIGHTNING_MTP_DRAFT_TOKENS + 1
 # below this many keys that kernel already serves the batch.
 _VERIFY_KERNEL_MAX_KEYS = 8192
 _ENGAGED_LOGGED: set[tuple[int, int]] = set()
+# mlx-vlm's decode pads, and the left_padding object they were last compared with.
+_PADS_ATTR = "_qwen3_5_decode_left_padding"
+_PADS_CHECKED = "_omlx_decode_pads_checked"
 
 
 def _log_engaged(rows: int, q_len: int) -> None:
@@ -204,14 +207,23 @@ def _drop_stale_decode_pads(cache) -> None:
 
     mlx-vlm's verifier stores the pads on every layer's cache, but the qwen4_exp
     forward only refreshes them on the first full-attention layer. After a row
-    joins or leaves, the other layers still carry the old list.
+    joins or leaves, the other layers still carry the old list. A row that
+    joins as another leaves keeps the count, so only the values tell.
+
+    Every join, leave and realignment rebinds ``left_padding``, so the pads are
+    compared once per ``left_padding`` object, not once per layer and step.
     """
-    pads = getattr(cache, "_qwen3_5_decode_left_padding", None)
+    pads = getattr(cache, _PADS_ATTR, None)
     if pads is None:
         return
     left = getattr(cache, "left_padding", None)
-    if not isinstance(left, mx.array) or list(pads) != left.tolist():
-        delattr(cache, "_qwen3_5_decode_left_padding")
+    if isinstance(left, mx.array):
+        if cache.__dict__.get(_PADS_CHECKED) is left:
+            return
+        if list(pads) == left.tolist():
+            cache.__dict__[_PADS_CHECKED] = left
+            return
+    delattr(cache, _PADS_ATTR)
 
 
 def apply_qwen35_padded_row_attention_patch() -> bool:
@@ -309,6 +321,7 @@ def apply_qwen35_padded_row_attention_patch() -> bool:
                 setattr(entry, _ROWS_ATTR, rows)
 
     def attention(queries, keys, values, *, cache, scale, mask):
+        _drop_stale_decode_pads(cache)
         t = dr.tails(cache)
         if t is not None:
             # No batched path knows that rows end at _idx - tail.
@@ -338,7 +351,6 @@ def apply_qwen35_padded_row_attention_patch() -> bool:
                 if out is not None:
                     _log_engaged(len(pads), queries.shape[2])
                     return out
-        _drop_stale_decode_pads(cache)
         return original_attention(
             queries, keys, values, cache=cache, scale=scale, mask=mask
         )
