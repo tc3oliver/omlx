@@ -576,3 +576,65 @@ def test_padded_batch_matches_solo_rows_through_batch_changes(patched, seed):
             for layer, c in enumerate(caches):
                 _cycle([c], 4, accepted, seed=seed * 50 + event_no + layer)
         step(rng.choice([1, 1, 2]), verifier=False)
+
+
+def _swapped_layer_pair(first_lengths, kept, joined, seed):
+    """Two full-attention layers whose batch changed at the same count.
+
+    The second layer keeps the pads the verifier stored before the swap, the way
+    the qwen4_exp forward leaves every layer but the first.
+    """
+    layers = [_bank(first_lengths, seed=seed + n) for n in range(2)]
+    stale = layers[1].left_padding.tolist()
+    for n, c in enumerate(layers):
+        c.__dict__[dr.MARK] = True
+        c.filter(kept)
+        c.extend(_bank([joined], seed=seed + 10 + n))
+    layers[1]._qwen3_5_decode_left_padding = stale
+    assert stale != layers[1].left_padding.tolist()
+    assert len(stale) == layers[1].left_padding.size
+    return layers
+
+
+def _decode_step(layers, seed):
+    batch = int(layers[0].left_padding.shape[0])
+    mx.random.seed(seed)
+    h = mx.zeros((batch, 1, 8), dtype=DTYPE)
+    mask = q35._create_qwen3_5_attention_mask(h, layers[0])
+    assert isinstance(mask, str)
+    nk = mx.random.normal((batch, KV_HEADS, 1, D)).astype(DTYPE)
+    q = mx.random.normal((batch, Q_HEADS, 1, D)).astype(DTYPE)
+    rows = [_live_rows(layers[1])]
+    keys, values = layers[1].update_and_fetch(nk, nk)
+    return q, keys, values, rows[0], nk
+
+
+def _solo_rows(q, before, nk):
+    out = []
+    for r, (bk, bv) in enumerate(before):
+        rk = mx.concatenate([bk[None], nk[r : r + 1]], axis=2)
+        rv = mx.concatenate([bv[None], nk[r : r + 1]], axis=2)
+        out.append(mx.fast.scaled_dot_product_attention(q[r : r + 1], rk, rv, scale=SCALE))
+    return mx.concatenate(out, axis=0)
+
+
+def test_stale_decode_pads_do_not_reach_the_per_row_decode_path(patched):
+    # Rows with different ragged-kernel plans take _decode_rows, which reads the
+    # stored pads. After a swap at the same count they describe the old rows.
+    layers = _swapped_layer_pair([SHORT, LONG], [1], SHORT + 100, seed=1)
+    q, keys, values, before, nk = _decode_step(layers, seed=5)
+    got = _call(q, keys, values, layers[1], None)
+    want = _solo_rows(q, before, nk)
+    assert mx.allclose(got, want, atol=3e-2, rtol=3e-2).item()
+
+
+def test_stale_decode_pads_do_not_reach_the_tail_path(patched):
+    # A layer with tails reads the stored pads before any fallback.
+    layers = _swapped_layer_pair([SHORT, LONG], [1], SHORT + 100, seed=2)
+    for c in layers:
+        _cycle([c], 4, [3, 1], seed=9)
+    assert dr.tails(layers[1]) is not None
+    q, keys, values, before, nk = _decode_step(layers, seed=6)
+    got = _call(q, keys, values, layers[1], None)
+    want = _solo_rows(q, before, nk)
+    assert mx.allclose(got, want, atol=3e-2, rtol=3e-2).item()
