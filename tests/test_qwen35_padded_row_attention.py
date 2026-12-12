@@ -462,3 +462,28 @@ def test_mixed_quantized_batch_rolls_back_like_the_deepcopy(
                 )
         step = mx.random.randint(0, 100, (2, 1), key=mx.random.key(200 + cycle))
         mx.eval(language.model(step, cache=cache))
+
+
+
+@pytest.mark.parametrize("leaves", [0, 1])
+def test_decode_pads_left_by_the_verifier_do_not_outlive_a_join(patched, leaves):
+    # The verifier stores the pads on every layer's cache; a forward that
+    # refreshes only the first full-attention layer leaves the rest stale
+    # once the rows change. A join alone raised KeyError in the per-row
+    # fallback; a row leaving as another joins keeps the count and would
+    # read the wrong pads without raising.
+    cache, q, k, v, mask, pads = _step([300, 500, 700], 1)
+    cache._qwen3_5_decode_left_padding = list(pads)
+    if leaves:
+        cache.filter([0, 2])
+    cache.extend(_bank([400]))
+    mx.random.seed(3)
+    batch = int(cache.left_padding.shape[0])
+    assert batch == 4 - leaves
+    assert cache._qwen3_5_decode_left_padding != cache.left_padding.tolist()
+    kk = mx.random.normal((batch, KV_HEADS, 1, D)).astype(DTYPE)
+    keys, values = cache.update_and_fetch(kk, kk)
+    q = mx.random.normal((batch, Q_HEADS, 1, D)).astype(DTYPE)
+    out = _call(q, keys, values, cache, None)
+    assert out.shape[0] == batch
+    assert not hasattr(cache, "_qwen3_5_decode_left_padding")
