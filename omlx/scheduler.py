@@ -2914,6 +2914,9 @@ class Scheduler:
         # the front of the queue for a relevant in-flight store without
         # blocking the scheduler step that continues existing decode/prefill.
         self._cache_freshness_waits: dict[str, _CacheFreshnessWait] = {}
+        # request_id -> (donor request_id, deadline) for a waiting request
+        # whose prompt head another request is still prefilling; () = none.
+        self._prefill_donor_waits: dict[str, tuple] = {}
         self._ssd_prefetches: dict[str, _SsdPrefetch | None] = {}
         self._ssd_prefetch_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._ssd_prefetch_stop = threading.Event()
@@ -6280,6 +6283,7 @@ class Scheduler:
         if drafter is not None:
             drafter.release_request(request_id)
         self._cache_freshness_waits.pop(request_id, None)
+        self._prefill_donor_waits.pop(request_id, None)
         prefetch = self._ssd_prefetches.pop(request_id, None)
         if prefetch is not None:
             prefetch.future.cancel()
@@ -8029,6 +8033,7 @@ class Scheduler:
         Precondition: state.sampler, state.sm, state.per_row_lps are set.
         """
         _start_request_stream(request, self.requests)
+        self._store_prompt_early(request, state.cache)
 
         # #2219: both chunked-completion paths (inline first chunk and
         # _advance_chunked_prefills) funnel through here, but external VLM MTP
@@ -11457,6 +11462,108 @@ class Scheduler:
             return True
         return False
 
+    # A request whose prompt head another request is still prefilling waits for
+    # that prefill and its prompt store instead of prefilling the head again.
+    _INFLIGHT_PREFILL_WAIT_TIMEOUT_S = 20.0
+
+    def _find_prefill_donor(self, request: Request) -> tuple:
+        """Pick a request mid-prefill whose prompt head this one can reuse.
+
+        Returns ``(donor_request_id, deadline)`` or ``()``. A donor counts only
+        when it stores its prompt at prefill end (``_store_prompt_early``),
+        and shares the head under the same extra keys. Prefill is serial, so
+        waiting costs the donor's remaining chunks and redoing costs them plus
+        the whole head.
+        """
+        prompt = request.prompt_token_ids or []
+        if len(prompt) < self._CACHE_FRESHNESS_WAIT_MIN_COMMON_TOKENS:
+            return ()
+        best: tuple = ()
+        best_common = 0
+        for rid, state in self._prefill_states.items():
+            donor = state.request
+            if rid == request.request_id or not self._early_prompt_store_wanted(donor):
+                continue
+            if (
+                donor.vlm_extra_keys_for_cache != request.vlm_extra_keys_for_cache
+                or donor.vlm_extra_key_token_start_for_cache
+                != request.vlm_extra_key_token_start_for_cache
+                or donor.vlm_extra_key_ranges_for_cache
+                != request.vlm_extra_key_ranges_for_cache
+            ):
+                continue
+            common = self._common_prefix_len(prompt, donor.prompt_token_ids or [])
+            if not (
+                common >= self._CACHE_FRESHNESS_WAIT_MIN_COMMON_TOKENS
+                or common / len(prompt) >= self._CACHE_FRESHNESS_WAIT_MIN_PROMPT_RATIO
+            ):
+                continue
+            if common > best_common:
+                best_common = common
+                best = (
+                    rid,
+                    time.monotonic() + self._INFLIGHT_PREFILL_WAIT_TIMEOUT_S,
+                    common,
+                )
+        return best
+
+    def _defer_for_inflight_prefill(self, request: Request) -> bool:
+        """Hold a request while a donor prefills its head; False once it is stored."""
+        rid = request.request_id
+        entry = self._prefill_donor_waits.get(rid)
+        if entry is None:
+            entry = self._find_prefill_donor(request)
+            self._prefill_donor_waits[rid] = entry
+            if entry:
+                logger.info(
+                    "Deferring %s up to %.0fs for in-flight prefill %s "
+                    "(common_prefix=%d/%d)",
+                    rid,
+                    self._INFLIGHT_PREFILL_WAIT_TIMEOUT_S,
+                    entry[0],
+                    entry[2],
+                    len(request.prompt_token_ids or []),
+                )
+        if not entry:
+            return False
+        # Once the donor leaves prefill its early prompt store is in flight and
+        # the freshness wait below covers the rest.
+        return entry[0] in self._prefill_states and time.monotonic() < entry[1]
+
+    def _early_prompt_store_wanted(self, request: Request) -> bool:
+        return (
+            self._store_cache_executor is not None
+            and self._abort_keeps_cache(request)
+            and len(request.prompt_token_ids or [])
+            >= self._CACHE_FRESHNESS_WAIT_MIN_COMMON_TOKENS
+            and not self._bypass_hot_cache_under_pressure()
+        )
+
+    def _store_prompt_early(self, request: Request, cache: list[Any]) -> None:
+        """Store a finished prefill's prompt now, not when the request ends.
+
+        Without it a request that arrives while this one decodes cannot reuse
+        the prompt head until the whole reply is done.
+        """
+        if not self._early_prompt_store_wanted(request) or not cache:
+            return
+        tokens = list(request.prompt_token_ids[: _cache_base_sizes(cache)])
+        try:
+            _safe_sync_stream(self._stream)
+            prepared = self._prepare_live_cache_store(
+                request.request_id, cache, tokens
+            )
+        except Exception as e:
+            if is_command_buffer_error(e):
+                raise
+            logger.debug("Early prompt store skipped for %s: %s", request.request_id, e)
+            return
+        if prepared is not None:
+            # Its own key: the request is still live, and the drain removes by key.
+            self._submit_abort_store(
+                request, prepared, key=f"{request.request_id}:early"
+            )
+
     def _should_defer_for_cache_freshness(self, request: Request) -> bool:
         """Defer only this waiting request until a relevant store is visible.
 
@@ -11466,6 +11573,8 @@ class Scheduler:
         """
         if self.block_aware_cache is None:
             return False
+        if self._defer_for_inflight_prefill(request):
+            return True
 
         now = time.monotonic()
         wait = self._cache_freshness_waits.get(request.request_id)
@@ -13134,10 +13243,13 @@ class Scheduler:
             return None
 
     def _submit_abort_store(
-        self, request: "Request", prepared: tuple[list[int], list[Any], Any, Any]
+        self,
+        request: "Request",
+        prepared: tuple[list[int], list[Any], Any, Any],
+        key: str | None = None,
     ) -> Any:
-        """Store a cancelled request's extracted progress off-thread."""
-        request_id = request.request_id
+        """Store a request's extracted progress off-thread (key: future/drain id)."""
+        request_id = key or request.request_id
         tokens, cache_to_store, model_cache_config, snapshots = prepared
         gate = self._store_cache_gate
         if gate is not None:
@@ -13987,7 +14099,11 @@ class Scheduler:
             request = self.waiting[0]
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
-            if self._should_defer_for_cache_freshness(request):
+            if self._should_defer_for_cache_freshness(request) and not (
+                # A request waiting on a prefill must not hold the queue head.
+                self._prefill_donor_waits.get(request.request_id)
+                and self._promote_past_ssd_prefetch()
+            ):
                 break
             if (
                 self._should_defer_for_ssd_prefetch(request)
@@ -13997,6 +14113,7 @@ class Scheduler:
 
             request = self.waiting.popleft()
             self._cache_freshness_waits.pop(request.request_id, None)
+            self._prefill_donor_waits.pop(request.request_id, None)
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
 
@@ -16838,6 +16955,7 @@ class Scheduler:
         self._inflight_store_futures.clear()
         self._inflight_store_info.clear()
         self._cache_freshness_waits.clear()
+        self._prefill_donor_waits.clear()
         self._ssd_prefetches.clear()
         self._prefix_cache_prepared.clear()
         self.batch_generator = None
@@ -17009,6 +17127,7 @@ class Scheduler:
             self._inflight_store_futures.clear()
             self._inflight_store_info.clear()
             self._cache_freshness_waits.clear()
+            self._prefill_donor_waits.clear()
             self._prefix_cache_prepared.clear()
         if self._ssd_prefetch_executor is not None:
             self._ssd_prefetch_stop.set()
