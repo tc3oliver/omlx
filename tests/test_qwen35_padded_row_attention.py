@@ -487,3 +487,92 @@ def test_decode_pads_left_by_the_verifier_do_not_outlive_a_join(patched, leaves)
     out = _call(q, keys, values, cache, None)
     assert out.shape[0] == batch
     assert not hasattr(cache, "_qwen3_5_decode_left_padding")
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_padded_batch_matches_solo_rows_through_batch_changes(patched, seed):
+    """Rows join, leave, swap, are cancelled and roll back raggedly. After every
+    event each layer's decode pads agree with its cache, and the padded batched
+    attention of every row equals that row run alone."""
+    rng = random.Random(seed)
+    layers = 3
+    lengths = [rng.choice([40, 300, 900, 2500]) for _ in range(3)]
+    caches = []
+    for layer in range(layers):
+        c = _bank(lengths, seed=100 * seed + layer)
+        c.__dict__[dr.MARK] = True
+        caches.append(c)
+    spec = [types.SimpleNamespace(is_linear=False)] * layers
+    counter = [1000 * seed]
+
+    def new_row(n):
+        counter[0] += 1
+        return [_bank([n], seed=counter[0] + layer) for layer in range(layers)]
+
+    def step(length, verifier):
+        n = int(caches[0].left_padding.shape[0])
+        h = mx.zeros((n, length, 8), dtype=DTYPE)
+        with dr.verifying() if length > 1 else contextlib.nullcontext():
+            mask = q35._create_qwen3_5_attention_mask(h, caches[0])
+            decode = isinstance(mask, str)
+            if verifier:
+                # mlx-vlm's verifier stores the pads on every layer's cache;
+                # the qwen4_exp forward does not.
+                pads = caches[0]._qwen3_5_decode_left_padding if decode else None
+                q35._set_qwen3_5_decode_left_padding(caches, spec, pads)
+            for layer, c in enumerate(caches):
+                before = _live_rows(c)
+                mx.random.seed(rng.randrange(10**6))
+                nk = mx.random.normal((n, KV_HEADS, length, D)).astype(DTYPE)
+                nv = mx.random.normal((n, KV_HEADS, length, D)).astype(DTYPE)
+                q = mx.random.normal((n, Q_HEADS, length, D)).astype(DTYPE)
+                keys, values = c.update_and_fetch(nk, nv)
+                got = _call(q, keys, values, c, None if decode else mask)
+                if got is None:
+                    # No padding left: the model's ordinary attention.
+                    got = q35.scaled_dot_product_attention(
+                        q, keys, values, cache=c, scale=SCALE, mask=None if decode else mask
+                    )
+                pads_now = getattr(c, "_qwen3_5_decode_left_padding", None)
+                assert pads_now is None or list(pads_now) == c.left_padding.tolist()
+                rows = []
+                for r, (bk, bv) in enumerate(before):
+                    rk = mx.concatenate([bk[None], nk[r : r + 1]], axis=2)
+                    rv = mx.concatenate([bv[None], nv[r : r + 1]], axis=2)
+                    rows.append(
+                        mx.fast.scaled_dot_product_attention(
+                            q[r : r + 1], rk, rv, scale=SCALE
+                        )
+                        if length == 1
+                        else _loop(q[r : r + 1], rk, rv)
+                    )
+                want = mx.concatenate(rows, axis=0)
+                assert got.shape == want.shape
+                assert mx.allclose(got, want, atol=3e-2, rtol=3e-2).item(), (layer, length)
+
+    def leave(row):
+        keep = [i for i in range(int(caches[0].left_padding.shape[0])) if i != row]
+        for c in caches:
+            c.filter(keep)
+
+    def join():
+        extra = new_row(rng.choice([40, 300, 900, 2500]))
+        for c, e in zip(caches, extra):
+            c.extend(e)
+
+    for event_no in range(8):
+        step(1, verifier=True)
+        n = int(caches[0].left_padding.shape[0])
+        event = rng.choice(["join", "leave", "swap", "cancel", "rollback", "rollback"])
+        if event == "join" and n < 6:
+            join()
+        elif event in ("leave", "cancel") and n > 2:
+            leave(rng.randrange(n))
+        elif event == "swap":
+            leave(rng.randrange(n))
+            join()
+        else:
+            accepted = [rng.randrange(4) for _ in range(n)]
+            for layer, c in enumerate(caches):
+                _cycle([c], 4, accepted, seed=seed * 50 + event_no + layer)
+        step(rng.choice([1, 1, 2]), verifier=False)
